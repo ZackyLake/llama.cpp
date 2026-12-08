@@ -12,6 +12,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <fstream>
@@ -3407,7 +3408,17 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     ml.init_mappings(false); // no prefetching
 
     std::vector<std::unique_ptr<llama_model_loader>> ref_loaders;
+    std::optional<std::regex> skip_ref_regex;
     if (fname_ref != nullptr && fname_ref[0] != '\0') {
+        if (!params->dry_run) {
+            if (const char * pattern = std::getenv("SKIP_REF")) {
+                try { skip_ref_regex.emplace(pattern); }
+                catch (const std::regex_error & err) {
+                    throw std::runtime_error(format("invalid SKIP_REF regex: %s", err.what()));
+                }
+            }
+        }
+
         const std::string ref_fnames(fname_ref);
         size_t begin = 0;
         while (begin <= ref_fnames.size()) {
@@ -3853,7 +3864,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         const llama_model_loader * ref_loader = nullptr;
         const llama_model_loader::llama_tensor_weight * ref_weight = nullptr;
         bool copy_from_ref = false;
-        if (!params->dry_run) {
+        if (!params->dry_run && (!skip_ref_regex || !std::regex_search(ggml_get_name(tensor), *skip_ref_regex))) {
             const auto ref_it = ref_tensors.find(ggml_get_name(tensor));
             if (ref_it != ref_tensors.end() && ref_it->second.weight->tensor->type == new_type) {
                 ref_loader = ref_it->second.loader;

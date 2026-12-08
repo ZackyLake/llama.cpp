@@ -290,12 +290,16 @@ def write_output(
         writer.close()
 
 
-def output_paths(input_path: Path) -> tuple[Path, Path]:
+def output_paths(input_path: Path, out_dir: Path | None = None) -> tuple[Path, Path]:
+    if out_dir is None:
+        out_dir = input_path.parent
+    elif not out_dir.is_dir():
+        raise NotADirectoryError(f"output directory does not exist or is not a directory: {out_dir}")
     match = SPLIT_FILENAME.fullmatch(input_path.stem)
     base = match.group("base") if match is not None else input_path.stem
     return (
-        input_path.with_name(f"{base}-ple.gguf"),
-        input_path.with_name(f"{base}-nople.gguf"),
+        out_dir / f"{base}-ple.gguf",
+        out_dir / f"{base}-nople.gguf",
     )
 
 
@@ -304,6 +308,8 @@ def split_model(
     max_map_bytes: int = MAX_MAP_BYTES,
     skip_ple: bool = False,
     skip_nople: bool = False,
+    *,
+    out_dir: Path | None = None,
 ) -> tuple[Path | None, Path | None]:
     if skip_ple and skip_nople:
         raise ValueError("cannot skip both outputs")
@@ -312,7 +318,7 @@ def split_model(
     if not input_path.is_file():
         raise FileNotFoundError(f"input GGUF does not exist: {input_path}")
 
-    ple_path, nople_path = output_paths(input_path)
+    ple_path, nople_path = output_paths(input_path, out_dir)
     targets = []
     if not skip_ple:
         targets.append(ple_path)
@@ -339,10 +345,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("input", type=Path, help="input GGUF file or one shard of a split GGUF model")
     parser.add_argument("--skip-ple", action="store_true", help="do not create the PLE-only GGUF")
     parser.add_argument("--skip-nople", action="store_true", help="do not create the GGUF without the PLE tensor")
+    parser.add_argument("--out_dir", type=Path, help="existing output directory (default: input directory)")
     args = parser.parse_args(argv)
 
     try:
-        ple_path, nople_path = split_model(args.input, skip_ple=args.skip_ple, skip_nople=args.skip_nople)
+        ple_path, nople_path = split_model(
+            args.input, skip_ple=args.skip_ple, skip_nople=args.skip_nople, out_dir=args.out_dir,
+        )
     except (OSError, ValueError, RuntimeError, KeyError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
