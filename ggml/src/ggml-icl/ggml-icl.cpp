@@ -1101,6 +1101,13 @@ struct sgrow_kernel {
         if (noasm) {
             result += " -D SGROW_NOASM=1";
         }
+        static const bool extra_u32v4 = [] {
+            const char * value = std::getenv("sgrowextra");
+            return value && (std::string_view(value) == "true" || std::string_view(value) == "1");
+        }();
+        if (extra_u32v4) {
+            result += " -D EXTRA_U32V4=1";
+        }
 
         size_t act_share = 0;
         static const bool act_share_enabled = [] {

@@ -53,9 +53,6 @@ static inline __attribute__((overloadable)) uint8_t test_bit_to_get_high4(uint8_
     return shift_to_get_high4(shift, val);
 }
 
-#define READ16x2(src, idx) as_uint((ushort2)(src[idx], src[idx + 1u]))
-//#define READ16x2(src, idx) bitfieldInsert((uint)(src[idx]), (uint)(src[idx + 1u]), 16, 16)
-
 #ifndef DATA_A_IQK_ROW
 static inline float iqk_block_scale(const __global A_TYPE * weights) {
     const __global A_TYPE_BLOCK * data_a = (const __global A_TYPE_BLOCK *) weights;
@@ -118,9 +115,9 @@ static inline void prepare_a_k16x4_iter_shifted(const __global A_TYPE * weights,
         const bool is_hi_table = (bool)((data_a[ib_k].extra >> extra_shift_idx) & (uint16_t)(1));
 
         qs_a[i] = (int4)(unpack_iq2_k(lut, (qs.x >> shift) & 0x03030303u, is_hi_table),
-                          unpack_iq2_k(lut, (qs.y >> shift) & 0x03030303u, is_hi_table),
-                          unpack_iq2_k(lut, (qs.z >> shift) & 0x03030303u, is_hi_table),
-                          unpack_iq2_k(lut, (qs.w >> shift) & 0x03030303u, is_hi_table));
+                         unpack_iq2_k(lut, (qs.y >> shift) & 0x03030303u, is_hi_table),
+                         unpack_iq2_k(lut, (qs.z >> shift) & 0x03030303u, is_hi_table),
+                         unpack_iq2_k(lut, (qs.w >> shift) & 0x03030303u, is_hi_table));
     }
 }
 #define SG_A_SHAPE_16x4
@@ -136,12 +133,10 @@ static inline void prepare_a_k16x4_iter(const __global A_TYPE * weights, __local
     const bool is_high_half = (bool)(subid & (uint16_t)(2));
     const uint16_t qs_idx = subid << 3;
     const uint16_t qh_idx = is_high_16 ? (uint16_t)(8) : (uint16_t)(0);
-    const uint32_t ql0 = READ16x2(data_a_packed16[ib_k].qs, qs_idx);
-    const uint32_t ql1 = READ16x2(data_a_packed16[ib_k].qs, qs_idx + 2u);
-    const uint32_t ql2 = READ16x2(data_a_packed16[ib_k].qs, qs_idx + 4u);
-    const uint32_t ql3 = READ16x2(data_a_packed16[ib_k].qs, qs_idx + 6u);
-    const uint32_t h_0 = READ16x2(data_a_packed16[ib_k].qh, qh_idx + (is_high_half ? 4u : 0u));
-    const uint32_t h_1 = READ16x2(data_a_packed16[ib_k].qh, qh_idx + (is_high_half ? 6u : 2u));
+    const uint4 ql = u16_load_u32v4(&data_a_packed16[ib_k].qs[qs_idx]);
+    const uint2 h = u16_load_u32v2(&data_a_packed16[ib_k].qh[qh_idx + (is_high_half ? 4u : 0u)]);
+    const uint32_t h_0 = h.x;
+    const uint32_t h_1 = h.y;
     const uint32_t h_0_xor = sub_group_shuffle_xor(h_0, 8u);
     const uint32_t h_1_xor = sub_group_shuffle_xor(h_1, 8u);
     const uint32_t qh0 = is_high_half ? h_0_xor : h_0;
@@ -150,7 +145,7 @@ static inline void prepare_a_k16x4_iter(const __global A_TYPE * weights, __local
     const uint32_t qh3 = is_high_half ? h_1 : h_1_xor;
     const uint16_t scale_shift = (is_high_half ? (uint16_t)(8) : (uint16_t)(0)) + (uint16_t)(is_high_16);
     const uint32_t scale_idx = is_high_half ? 2u : 0u;
-    const uint32_t scale_packed = READ16x2(data_a_packed16[ib_k].scales_l, scale_idx);
+    const uint32_t scale_packed = u16_loadu_u32(&data_a_packed16[ib_k].scales_l[scale_idx]);
     const uint32_t scale_nibbles = (scale_packed >> (is_high_16 ? 4u : 0u)) & 0x0F0F0F0Fu;
     const uint32_t scale_shifted = (scale_nibbles << 1u) | 0x01010101u;
     const uint16_t scale_h = data_a_packed16[ib_k].scales_h >> scale_shift;
@@ -163,10 +158,10 @@ static inline void prepare_a_k16x4_iter(const __global A_TYPE * weights, __local
         const uint16_t extra_shift_idx = shift_l + scale_shift;
         const bool is_hi_table = (bool)((data_a[ib_k].extra >> extra_shift_idx) & (uint16_t)(1));
 
-        qs_a[slot] = (int4)(unpack_iq3_k(lut, ql0 >> shift_l, qh0 >> shift_h, is_hi_table),
-                            unpack_iq3_k(lut, ql1 >> shift_l, qh1 >> shift_h, is_hi_table),
-                            unpack_iq3_k(lut, ql2 >> shift_l, qh2 >> shift_h, is_hi_table),
-                            unpack_iq3_k(lut, ql3 >> shift_l, qh3 >> shift_h, is_hi_table));
+        qs_a[slot] = (int4)(unpack_iq3_k(lut, ql.x >> shift_l, qh0 >> shift_h, is_hi_table),
+                            unpack_iq3_k(lut, ql.y >> shift_l, qh1 >> shift_h, is_hi_table),
+                            unpack_iq3_k(lut, ql.z >> shift_l, qh2 >> shift_h, is_hi_table),
+                            unpack_iq3_k(lut, ql.w >> shift_l, qh3 >> shift_h, is_hi_table));
     }
 }
 
@@ -179,12 +174,10 @@ static inline void prepare_a_k16x4_iter_shifted(const __global A_TYPE * weights,
     const bool is_high_half = (bool)(subid & (uint16_t)(2));
     const uint16_t qs_idx = subid << 3;
     const uint16_t qh_idx = is_high_16 ? (uint16_t)(8) : (uint16_t)(0);
-    const uint32_t ql0 = READ16x2(data_a_packed16[ib_k].qs, qs_idx);
-    const uint32_t ql1 = READ16x2(data_a_packed16[ib_k].qs, qs_idx + 2u);
-    const uint32_t ql2 = READ16x2(data_a_packed16[ib_k].qs, qs_idx + 4u);
-    const uint32_t ql3 = READ16x2(data_a_packed16[ib_k].qs, qs_idx + 6u);
-    const uint32_t h_0 = READ16x2(data_a_packed16[ib_k].qh, qh_idx + (is_high_half ? 4u : 0u));
-    const uint32_t h_1 = READ16x2(data_a_packed16[ib_k].qh, qh_idx + (is_high_half ? 6u : 2u));
+    const uint4 ql = u16_load_u32v4(&data_a_packed16[ib_k].qs[qs_idx]);
+    const uint2 h = u16_load_u32v2(&data_a_packed16[ib_k].qh[qh_idx + (is_high_half ? 4u : 0u)]);
+    const uint32_t h_0 = h.x;
+    const uint32_t h_1 = h.y;
     const uint32_t h_0_xor = sub_group_shuffle_xor(h_0, 8u);
     const uint32_t h_1_xor = sub_group_shuffle_xor(h_1, 8u);
     const uint32_t qh0 = is_high_half ? h_0_xor : h_0;
@@ -193,7 +186,7 @@ static inline void prepare_a_k16x4_iter_shifted(const __global A_TYPE * weights,
     const uint32_t qh3 = is_high_half ? h_1 : h_1_xor;
     const uint16_t scale_shift = (is_high_half ? (uint16_t)(8) : (uint16_t)(0)) + (uint16_t)(is_high_16);
     const uint32_t scale_idx = is_high_half ? 2u : 0u;
-    const uint32_t scale_packed = READ16x2(data_a_packed16[ib_k].scales_l, scale_idx);
+    const uint32_t scale_packed = u16_loadu_u32(&data_a_packed16[ib_k].scales_l[scale_idx]);
     const uint32_t scale_nibbles = (scale_packed >> (is_high_16 ? 4u : 0u)) & 0x0F0F0F0Fu;
     const uint32_t scale_shifted = (scale_nibbles << 1u) | 0x01010101u;
     const uint16_t scale_h = data_a_packed16[ib_k].scales_h >> scale_shift;
@@ -208,10 +201,10 @@ static inline void prepare_a_k16x4_iter_shifted(const __global A_TYPE * weights,
         const uint16_t extra_shift_idx = preshift_i * (uint16_t)(2) + scale_shift;
         const bool is_hi_table = (bool)((data_a[ib_k].extra >> extra_shift_idx) & (uint16_t)(1));
 
-        qs_a[i] = (int4)(unpack_iq3_k(lut, ql0 >> shift_l, qh0 >> shift_h, is_hi_table),
-                          unpack_iq3_k(lut, ql1 >> shift_l, qh1 >> shift_h, is_hi_table),
-                          unpack_iq3_k(lut, ql2 >> shift_l, qh2 >> shift_h, is_hi_table),
-                          unpack_iq3_k(lut, ql3 >> shift_l, qh3 >> shift_h, is_hi_table));
+        qs_a[i] = (int4)(unpack_iq3_k(lut, ql.x >> shift_l, qh0 >> shift_h, is_hi_table),
+                         unpack_iq3_k(lut, ql.y >> shift_l, qh1 >> shift_h, is_hi_table),
+                         unpack_iq3_k(lut, ql.z >> shift_l, qh2 >> shift_h, is_hi_table),
+                         unpack_iq3_k(lut, ql.w >> shift_l, qh3 >> shift_h, is_hi_table));
 
     }
 }
@@ -282,21 +275,21 @@ static inline void prepare_a_k32x2_iter_shifted(const __global A_TYPE * weights,
     const bool is_hi_table3 = (bool)((table_offset_bits >> (row ^ (uint16_t)(3))) & (uint16_t)(1));
 
     qs_a[0] = (int4)(unpack_iq4_k(lut, qs0.x >> shift0, is_hi_table0),
-                      unpack_iq4_k(lut, qs0.y >> shift0, is_hi_table0),
-                      unpack_iq4_k(lut, qs0.z >> shift0, is_hi_table0),
-                      unpack_iq4_k(lut, qs0.w >> shift0, is_hi_table0));
+                     unpack_iq4_k(lut, qs0.y >> shift0, is_hi_table0),
+                     unpack_iq4_k(lut, qs0.z >> shift0, is_hi_table0),
+                     unpack_iq4_k(lut, qs0.w >> shift0, is_hi_table0));
     qs_a[1] = (int4)(unpack_iq4_k(lut, qs0.x >> shift1, is_hi_table1),
-                      unpack_iq4_k(lut, qs0.y >> shift1, is_hi_table1),
-                      unpack_iq4_k(lut, qs0.z >> shift1, is_hi_table1),
-                      unpack_iq4_k(lut, qs0.w >> shift1, is_hi_table1));
+                     unpack_iq4_k(lut, qs0.y >> shift1, is_hi_table1),
+                     unpack_iq4_k(lut, qs0.z >> shift1, is_hi_table1),
+                     unpack_iq4_k(lut, qs0.w >> shift1, is_hi_table1));
     qs_a[2] = (int4)(unpack_iq4_k(lut, qs1.x >> shift0, is_hi_table2),
-                      unpack_iq4_k(lut, qs1.y >> shift0, is_hi_table2),
-                      unpack_iq4_k(lut, qs1.z >> shift0, is_hi_table2),
-                      unpack_iq4_k(lut, qs1.w >> shift0, is_hi_table2));
+                     unpack_iq4_k(lut, qs1.y >> shift0, is_hi_table2),
+                     unpack_iq4_k(lut, qs1.z >> shift0, is_hi_table2),
+                     unpack_iq4_k(lut, qs1.w >> shift0, is_hi_table2));
     qs_a[3] = (int4)(unpack_iq4_k(lut, qs1.x >> shift1, is_hi_table3),
-                      unpack_iq4_k(lut, qs1.y >> shift1, is_hi_table3),
-                      unpack_iq4_k(lut, qs1.z >> shift1, is_hi_table3),
-                      unpack_iq4_k(lut, qs1.w >> shift1, is_hi_table3));
+                     unpack_iq4_k(lut, qs1.y >> shift1, is_hi_table3),
+                     unpack_iq4_k(lut, qs1.z >> shift1, is_hi_table3),
+                     unpack_iq4_k(lut, qs1.w >> shift1, is_hi_table3));
 
     const uint16_t scale_l = data_a_packed16[ib_k].scales_l[subid];
     const uint32_t scale_lo = u4x4_to_u8x4(scale_l);
@@ -386,21 +379,21 @@ static inline void prepare_a_k32x2_iter_shifted(const __global A_TYPE * weights,
     const bool is_high_table3 = (bool)((table_offset_bits >> (row ^ (uint16_t)(3))) & 1u);
 
     qs_a[0] = (int4)(unpack_iq5_k(lut, is_high_first ? (qs0.x >> 4u) : qs0.x, is_high_first ? (qh_shifted0.x << 3u) : (qh_shifted0.x << 4u), is_high_table0),
-                      unpack_iq5_k(lut, is_high_first ? (qs0.y >> 4u) : qs0.y, is_high_first ? (qh_shifted0.y << 3u) : (qh_shifted0.y << 4u), is_high_table0),
-                      unpack_iq5_k(lut, is_high_first ? (qs0.z >> 4u) : qs0.z, is_high_first ? (qh_shifted0.z << 3u) : (qh_shifted0.z << 4u), is_high_table0),
-                      unpack_iq5_k(lut, is_high_first ? (qs0.w >> 4u) : qs0.w, is_high_first ? (qh_shifted0.w << 3u) : (qh_shifted0.w << 4u), is_high_table0));
+                     unpack_iq5_k(lut, is_high_first ? (qs0.y >> 4u) : qs0.y, is_high_first ? (qh_shifted0.y << 3u) : (qh_shifted0.y << 4u), is_high_table0),
+                     unpack_iq5_k(lut, is_high_first ? (qs0.z >> 4u) : qs0.z, is_high_first ? (qh_shifted0.z << 3u) : (qh_shifted0.z << 4u), is_high_table0),
+                     unpack_iq5_k(lut, is_high_first ? (qs0.w >> 4u) : qs0.w, is_high_first ? (qh_shifted0.w << 3u) : (qh_shifted0.w << 4u), is_high_table0));
     qs_a[1] = (int4)(unpack_iq5_k(lut, is_high_first ? (qs1.x >> 4u) : qs1.x, is_high_first ? (qh_shifted1.x << 3u) : (qh_shifted1.x << 4u), is_high_table1),
-                      unpack_iq5_k(lut, is_high_first ? (qs1.y >> 4u) : qs1.y, is_high_first ? (qh_shifted1.y << 3u) : (qh_shifted1.y << 4u), is_high_table1),
-                      unpack_iq5_k(lut, is_high_first ? (qs1.z >> 4u) : qs1.z, is_high_first ? (qh_shifted1.z << 3u) : (qh_shifted1.z << 4u), is_high_table1),
-                      unpack_iq5_k(lut, is_high_first ? (qs1.w >> 4u) : qs1.w, is_high_first ? (qh_shifted1.w << 3u) : (qh_shifted1.w << 4u), is_high_table1));
+                     unpack_iq5_k(lut, is_high_first ? (qs1.y >> 4u) : qs1.y, is_high_first ? (qh_shifted1.y << 3u) : (qh_shifted1.y << 4u), is_high_table1),
+                     unpack_iq5_k(lut, is_high_first ? (qs1.z >> 4u) : qs1.z, is_high_first ? (qh_shifted1.z << 3u) : (qh_shifted1.z << 4u), is_high_table1),
+                     unpack_iq5_k(lut, is_high_first ? (qs1.w >> 4u) : qs1.w, is_high_first ? (qh_shifted1.w << 3u) : (qh_shifted1.w << 4u), is_high_table1));
     qs_a[2] = (int4)(unpack_iq5_k(lut, is_high_first ? qs0.x : (qs0.x >> 4u), is_high_first ? (qh_shifted0.x << 4u) : (qh_shifted0.x << 3u), is_high_table2),
-                      unpack_iq5_k(lut, is_high_first ? qs0.y : (qs0.y >> 4u), is_high_first ? (qh_shifted0.y << 4u) : (qh_shifted0.y << 3u), is_high_table2),
-                      unpack_iq5_k(lut, is_high_first ? qs0.z : (qs0.z >> 4u), is_high_first ? (qh_shifted0.z << 4u) : (qh_shifted0.z << 3u), is_high_table2),
-                      unpack_iq5_k(lut, is_high_first ? qs0.w : (qs0.w >> 4u), is_high_first ? (qh_shifted0.w << 4u) : (qh_shifted0.w << 3u), is_high_table2));
+                     unpack_iq5_k(lut, is_high_first ? qs0.y : (qs0.y >> 4u), is_high_first ? (qh_shifted0.y << 4u) : (qh_shifted0.y << 3u), is_high_table2),
+                     unpack_iq5_k(lut, is_high_first ? qs0.z : (qs0.z >> 4u), is_high_first ? (qh_shifted0.z << 4u) : (qh_shifted0.z << 3u), is_high_table2),
+                     unpack_iq5_k(lut, is_high_first ? qs0.w : (qs0.w >> 4u), is_high_first ? (qh_shifted0.w << 4u) : (qh_shifted0.w << 3u), is_high_table2));
     qs_a[3] = (int4)(unpack_iq5_k(lut, is_high_first ? qs1.x : (qs1.x >> 4u), is_high_first ? (qh_shifted1.x << 4u) : (qh_shifted1.x << 3u), is_high_table3),
-                      unpack_iq5_k(lut, is_high_first ? qs1.y : (qs1.y >> 4u), is_high_first ? (qh_shifted1.y << 4u) : (qh_shifted1.y << 3u), is_high_table3),
-                      unpack_iq5_k(lut, is_high_first ? qs1.z : (qs1.z >> 4u), is_high_first ? (qh_shifted1.z << 4u) : (qh_shifted1.z << 3u), is_high_table3),
-                      unpack_iq5_k(lut, is_high_first ? qs1.w : (qs1.w >> 4u), is_high_first ? (qh_shifted1.w << 4u) : (qh_shifted1.w << 3u), is_high_table3));
+                     unpack_iq5_k(lut, is_high_first ? qs1.y : (qs1.y >> 4u), is_high_first ? (qh_shifted1.y << 4u) : (qh_shifted1.y << 3u), is_high_table3),
+                     unpack_iq5_k(lut, is_high_first ? qs1.z : (qs1.z >> 4u), is_high_first ? (qh_shifted1.z << 4u) : (qh_shifted1.z << 3u), is_high_table3),
+                     unpack_iq5_k(lut, is_high_first ? qs1.w : (qs1.w >> 4u), is_high_first ? (qh_shifted1.w << 4u) : (qh_shifted1.w << 3u), is_high_table3));
 
     const uint16_t scale_l = (uint16_t)(data_a_packed32[ib_k].scales_l[subid >> 1] >>
                                       ((subid & (uint16_t)(1)) << 4));
@@ -492,21 +485,21 @@ static inline void prepare_a_k32x2_iter_shifted(const __global A_TYPE * weights,
     const bool is_hi_table3 = (bool)((table_offset_bits >> (row ^ (uint16_t)(3))) & 1u);
 
     qs_a[0] = (int4)(unpack_iq6_k(lut, qs0.x, qh0.x, shift0, is_hi_table0),
-                      unpack_iq6_k(lut, qs0.y, qh0.y, shift0, is_hi_table0),
-                      unpack_iq6_k(lut, qs0.z, qh0.z, shift0, is_hi_table0),
-                      unpack_iq6_k(lut, qs0.w, qh0.w, shift0, is_hi_table0));
+                     unpack_iq6_k(lut, qs0.y, qh0.y, shift0, is_hi_table0),
+                     unpack_iq6_k(lut, qs0.z, qh0.z, shift0, is_hi_table0),
+                     unpack_iq6_k(lut, qs0.w, qh0.w, shift0, is_hi_table0));
     qs_a[1] = (int4)(unpack_iq6_k(lut, qs1.x, qh1.x, shift0, is_hi_table1),
-                      unpack_iq6_k(lut, qs1.y, qh1.y, shift0, is_hi_table1),
-                      unpack_iq6_k(lut, qs1.z, qh1.z, shift0, is_hi_table1),
-                      unpack_iq6_k(lut, qs1.w, qh1.w, shift0, is_hi_table1));
+                     unpack_iq6_k(lut, qs1.y, qh1.y, shift0, is_hi_table1),
+                     unpack_iq6_k(lut, qs1.z, qh1.z, shift0, is_hi_table1),
+                     unpack_iq6_k(lut, qs1.w, qh1.w, shift0, is_hi_table1));
     qs_a[2] = (int4)(unpack_iq6_k(lut, qs0.x, qh0.x, shift1, is_hi_table2),
-                      unpack_iq6_k(lut, qs0.y, qh0.y, shift1, is_hi_table2),
-                      unpack_iq6_k(lut, qs0.z, qh0.z, shift1, is_hi_table2),
-                      unpack_iq6_k(lut, qs0.w, qh0.w, shift1, is_hi_table2));
+                     unpack_iq6_k(lut, qs0.y, qh0.y, shift1, is_hi_table2),
+                     unpack_iq6_k(lut, qs0.z, qh0.z, shift1, is_hi_table2),
+                     unpack_iq6_k(lut, qs0.w, qh0.w, shift1, is_hi_table2));
     qs_a[3] = (int4)(unpack_iq6_k(lut, qs1.x, qh1.x, shift1, is_hi_table3),
-                      unpack_iq6_k(lut, qs1.y, qh1.y, shift1, is_hi_table3),
-                      unpack_iq6_k(lut, qs1.z, qh1.z, shift1, is_hi_table3),
-                      unpack_iq6_k(lut, qs1.w, qh1.w, shift1, is_hi_table3));
+                     unpack_iq6_k(lut, qs1.y, qh1.y, shift1, is_hi_table3),
+                     unpack_iq6_k(lut, qs1.z, qh1.z, shift1, is_hi_table3),
+                     unpack_iq6_k(lut, qs1.w, qh1.w, shift1, is_hi_table3));
 
     *a_scales = as_char4(data_a_packed32[ib_k].scales[subid]);
 }
@@ -527,18 +520,8 @@ static inline uint32_t iqks_load_u32(const __global A_TYPE * weights, uint32_t o
 #if A_TYPE_ALIGN >= 4
     OPENCL_ASSUME((offset & 3u) == 0u);
     return ((const __global uint32_t *) weights)[offset / 4u];
-#elif 1
-    return as_uint(vload4(0, ((const __global uint8_t *) weights) + offset));
-#elif defined(INTEL_IP_VERSION)
-    uint32_t result;
-    __asm__("{\n"
-        ".decl gather_bytes v_type=G type=ub num_elts=64 align=GRF alias=<%0, 0>\n"
-            "svm_gather.1.4 (M1, 16) %1.0 gather_bytes.0\n"
-            "}\n"
-            : "=rw"(result) : "rw"((ulong) ((const __global uint8_t *) weights + offset)));
-    return result;
 #else
-    return as_uint((ushort2)(iqks_load_u16(weights, offset), iqks_load_u16(weights, offset + 2u)));
+    return u16_loadu_u32((const __global uint16_t *) ((const __global uint8_t *) weights + offset));
 #endif
 }
 
@@ -680,10 +663,7 @@ static inline void rm_prepare_a_k16x4_iter(const __global A_TYPE * weights, __lo
     const uint16_t qs_offset = laneid & (uint16_t)(0x0c);
     const uint16_t extra = iqks_load_u16(weights, block_byte_offset);
     const uint32_t qs_offset_bytes = block_byte_offset + 6u + 4u * qs_offset;
-    const uint4 qs = (uint4)(iqks_load_u32(weights, qs_offset_bytes),
-                            iqks_load_u32(weights, qs_offset_bytes + 4u),
-                            iqks_load_u32(weights, qs_offset_bytes + 8u),
-                            iqks_load_u32(weights, qs_offset_bytes + 12u));
+    const uint4 qs = u16_load_u32v4((const __global uint16_t *) ((const __global uint8_t *) weights + qs_offset_bytes));
     const uint16_t scale_packed = iqks_load_u16(weights, block_byte_offset + 2u + (is_high_half ? 2u : 0u));
     const uint32_t scale_lo4 = u4x4_to_u8x4(scale_packed);
     const uint32_t e = extra >> (is_high_half ? 12u : 8u);
@@ -710,10 +690,7 @@ static inline void rm_prepare_a_k16x4_iter_shifted(const __global A_TYPE * weigh
     const uint16_t qs_offset = laneid & (uint16_t)(0x0c);
     const uint16_t extra = iqks_load_u16(weights, block_byte_offset);
     const uint32_t qs_offset_bytes = block_byte_offset + 6u + 4u * qs_offset;
-    const uint4 qs = (uint4)(iqks_load_u32(weights, qs_offset_bytes),
-                           iqks_load_u32(weights, qs_offset_bytes + 4u),
-                           iqks_load_u32(weights, qs_offset_bytes + 8u),
-                           iqks_load_u32(weights, qs_offset_bytes + 12u));
+    const uint4 qs = u16_load_u32v4((const __global uint16_t *) ((const __global uint8_t *) weights + qs_offset_bytes));
     const uint16_t scale_packed = iqks_load_u16(weights, block_byte_offset + 2u + (is_high_half ? 2u : 0u));
     const uint32_t scale_lo4 = u4x4_to_u8x4(scale_packed);
     const uint32_t e = extra >> (is_high_half ? 12u : 8u);
@@ -729,9 +706,9 @@ static inline void rm_prepare_a_k16x4_iter_shifted(const __global A_TYPE * weigh
         const bool is_hi_table = (bool)((extra >> extra_shift_idx) & (uint16_t)(1));
 
         qs_a[i] = (int4)(unpack_iq2_k(lut, (qs.x >> shift) & 0x03030303u, is_hi_table),
-                          unpack_iq2_k(lut, (qs.y >> shift) & 0x03030303u, is_hi_table),
-                          unpack_iq2_k(lut, (qs.z >> shift) & 0x03030303u, is_hi_table),
-                          unpack_iq2_k(lut, (qs.w >> shift) & 0x03030303u, is_hi_table));
+                         unpack_iq2_k(lut, (qs.y >> shift) & 0x03030303u, is_hi_table),
+                         unpack_iq2_k(lut, (qs.z >> shift) & 0x03030303u, is_hi_table),
+                         unpack_iq2_k(lut, (qs.w >> shift) & 0x03030303u, is_hi_table));
     }
 }
 #define SG_A_SHAPE_16x4
@@ -748,12 +725,10 @@ static inline void rm_prepare_a_k16x4_iter(const __global A_TYPE * weights, __lo
     const uint16_t qh_offset = is_high_16 ? (uint16_t)(16) : (uint16_t)(0);
     const uint32_t qs_offset_bytes = block_byte_offset + 6u + qs_offset;
     const uint32_t qh_offset_bytes = block_byte_offset + 70u + qh_offset;
-    const uint32_t ql0 = iqks_load_u32(weights, qs_offset_bytes);
-    const uint32_t ql1 = iqks_load_u32(weights, qs_offset_bytes +  4u);
-    const uint32_t ql2 = iqks_load_u32(weights, qs_offset_bytes +  8u);
-    const uint32_t ql3 = iqks_load_u32(weights, qs_offset_bytes + 12u);
-    const uint32_t h_0 = iqks_load_u32(weights, qh_offset_bytes + (is_high_half ?  8u :  0u));
-    const uint32_t h_1 = iqks_load_u32(weights, qh_offset_bytes + (is_high_half ? 12u :  4u));
+    const uint4 ql = u16_load_u32v4((const __global uint16_t *) ((const __global uint8_t *) weights + qs_offset_bytes));
+    const uint2 h = u16_load_u32v2((const __global uint16_t *) ((const __global uint8_t *) weights + qh_offset_bytes + (is_high_half ? 8u : 0u)));
+    const uint32_t h_0 = h.x;
+    const uint32_t h_1 = h.y;
     const uint32_t h_0_xor = sub_group_shuffle_xor(h_0, 8u);
     const uint32_t h_1_xor = sub_group_shuffle_xor(h_1, 8u);
     const uint32_t qh0 = is_high_half ? h_0_xor : h_0;
@@ -762,7 +737,7 @@ static inline void rm_prepare_a_k16x4_iter(const __global A_TYPE * weights, __lo
     const uint32_t qh3 = is_high_half ? h_1 : h_1_xor;
     const uint16_t extra = iqks_load_u16(weights, block_byte_offset);
     const uint16_t scale_group_offset = is_high_half ? 4u : 0u;
-    const uint32_t scale_packed = iqks_load_u32(weights, block_byte_offset + 2u);
+    const uint32_t scale_packed = u16_loadu_u32((const __global uint16_t *) ((const __global uint8_t *) weights + block_byte_offset + 2u));
     const uint32_t scale_lo4 = (scale_packed >> scale_group_offset) & 0x0f0f0f0fu;
     const uint16_t neg_scale_hi4bit = (~(extra >> scale_group_offset)) & (uint16_t)(0x0f);
     const uint32_t scale_hi4 = ((neg_scale_hi4bit * 0x00204081u) & 0x01010101u) * 0xf0u;
@@ -773,10 +748,10 @@ static inline void rm_prepare_a_k16x4_iter(const __global A_TYPE * weights, __lo
         const uint16_t shift_l = slot << 1u;
         const bool is_hi_table = (bool)((extra >> (shift_h + (uint16_t)(8))) & (uint16_t)(1));
 
-        qs_a[slot] = (int4)(unpack_iq3_k(lut, ql0 >> shift_l, qh0 >> shift_h, is_hi_table),
-                            unpack_iq3_k(lut, ql1 >> shift_l, qh1 >> shift_h, is_hi_table),
-                            unpack_iq3_k(lut, ql2 >> shift_l, qh2 >> shift_h, is_hi_table),
-                            unpack_iq3_k(lut, ql3 >> shift_l, qh3 >> shift_h, is_hi_table));
+        qs_a[slot] = (int4)(unpack_iq3_k(lut, ql.x >> shift_l, qh0 >> shift_h, is_hi_table),
+                            unpack_iq3_k(lut, ql.y >> shift_l, qh1 >> shift_h, is_hi_table),
+                            unpack_iq3_k(lut, ql.z >> shift_l, qh2 >> shift_h, is_hi_table),
+                            unpack_iq3_k(lut, ql.w >> shift_l, qh3 >> shift_h, is_hi_table));
     }
 }
 
@@ -790,12 +765,10 @@ static inline void rm_prepare_a_k16x4_iter_shifted(const __global A_TYPE * weigh
     const uint16_t qh_offset = is_high_16 ? (uint16_t)(16) : (uint16_t)(0);
     const uint32_t qs_offset_bytes = block_byte_offset +  6u + qs_offset;
     const uint32_t qh_offset_bytes = block_byte_offset + 70u + qh_offset;
-    const uint32_t ql0 = iqks_load_u32(weights, qs_offset_bytes);
-    const uint32_t ql1 = iqks_load_u32(weights, qs_offset_bytes +  4u);
-    const uint32_t ql2 = iqks_load_u32(weights, qs_offset_bytes +  8u);
-    const uint32_t ql3 = iqks_load_u32(weights, qs_offset_bytes + 12u);
-    const uint32_t h_0 = iqks_load_u32(weights, qh_offset_bytes + (is_high_half ?  8u :  0u));
-    const uint32_t h_1 = iqks_load_u32(weights, qh_offset_bytes + (is_high_half ? 12u :  4u));
+    const uint4 ql = u16_load_u32v4((const __global uint16_t *) ((const __global uint8_t *) weights + qs_offset_bytes));
+    const uint2 h = u16_load_u32v2((const __global uint16_t *) ((const __global uint8_t *) weights + qh_offset_bytes + (is_high_half ? 8u : 0u)));
+    const uint32_t h_0 = h.x;
+    const uint32_t h_1 = h.y;
     const uint32_t h_0_xor = sub_group_shuffle_xor(h_0, 8u);
     const uint32_t h_1_xor = sub_group_shuffle_xor(h_1, 8u);
     const uint32_t qh0 = is_high_half ? h_0_xor : h_0;
@@ -804,7 +777,7 @@ static inline void rm_prepare_a_k16x4_iter_shifted(const __global A_TYPE * weigh
     const uint32_t qh3 = is_high_half ? h_1 : h_1_xor;
     const uint16_t extra = iqks_load_u16(weights, block_byte_offset);
     const uint32_t scale_group_offset = is_high_half ? 4u : 0u;
-    const uint32_t scale_packed = iqks_load_u32(weights, block_byte_offset + 2u);
+    const uint32_t scale_packed = u16_loadu_u32((const __global uint16_t *) ((const __global uint8_t *) weights + block_byte_offset + 2u));
     const uint32_t scale_lo4 = (scale_packed >> (is_high_half ? 4u : 0u)) & 0x0f0f0f0fu;
     const uint16_t e = extra >> (is_high_half ? 4u : 0u);
     const uint16_t neg_scale_hi4bit = (~e) & (uint16_t)(0x0f);
@@ -818,10 +791,10 @@ static inline void rm_prepare_a_k16x4_iter_shifted(const __global A_TYPE * weigh
         const uint16_t shift_l = preshift_i << 1;
         const bool is_hi_table = (bool)((extra >> (shift_h + (uint16_t)(8))) & (uint16_t)(1));
 
-        qs_a[i] = (int4)(unpack_iq3_k(lut, ql0 >> shift_l, qh0 >> shift_h, is_hi_table),
-                          unpack_iq3_k(lut, ql1 >> shift_l, qh1 >> shift_h, is_hi_table),
-                          unpack_iq3_k(lut, ql2 >> shift_l, qh2 >> shift_h, is_hi_table),
-                          unpack_iq3_k(lut, ql3 >> shift_l, qh3 >> shift_h, is_hi_table));
+        qs_a[i] = (int4)(unpack_iq3_k(lut, ql.x >> shift_l, qh0 >> shift_h, is_hi_table),
+                         unpack_iq3_k(lut, ql.y >> shift_l, qh1 >> shift_h, is_hi_table),
+                         unpack_iq3_k(lut, ql.z >> shift_l, qh2 >> shift_h, is_hi_table),
+                         unpack_iq3_k(lut, ql.w >> shift_l, qh3 >> shift_h, is_hi_table));
     }
 }
 #define SG_A_SHAPE_16x4
@@ -889,21 +862,21 @@ static inline void rm_prepare_a_k32x2_iter_shifted(const __global A_TYPE * weigh
     const bool is_hi_table3 = (bool)((table_bits >> (row ^ (uint16_t)(3))) & 1u);
 
     qs_a[0] = (int4)(unpack_iq4_k(lut, qs0.x >> shift0, is_hi_table0),
-                      unpack_iq4_k(lut, qs0.y >> shift0, is_hi_table0),
-                      unpack_iq4_k(lut, qs0.z >> shift0, is_hi_table0),
-                      unpack_iq4_k(lut, qs0.w >> shift0, is_hi_table0));
+                     unpack_iq4_k(lut, qs0.y >> shift0, is_hi_table0),
+                     unpack_iq4_k(lut, qs0.z >> shift0, is_hi_table0),
+                     unpack_iq4_k(lut, qs0.w >> shift0, is_hi_table0));
     qs_a[1] = (int4)(unpack_iq4_k(lut, qs0.x >> shift1, is_hi_table1),
-                      unpack_iq4_k(lut, qs0.y >> shift1, is_hi_table1),
-                      unpack_iq4_k(lut, qs0.z >> shift1, is_hi_table1),
-                      unpack_iq4_k(lut, qs0.w >> shift1, is_hi_table1));
+                     unpack_iq4_k(lut, qs0.y >> shift1, is_hi_table1),
+                     unpack_iq4_k(lut, qs0.z >> shift1, is_hi_table1),
+                     unpack_iq4_k(lut, qs0.w >> shift1, is_hi_table1));
     qs_a[2] = (int4)(unpack_iq4_k(lut, qs1.x >> shift0, is_hi_table2),
-                      unpack_iq4_k(lut, qs1.y >> shift0, is_hi_table2),
-                      unpack_iq4_k(lut, qs1.z >> shift0, is_hi_table2),
-                      unpack_iq4_k(lut, qs1.w >> shift0, is_hi_table2));
+                     unpack_iq4_k(lut, qs1.y >> shift0, is_hi_table2),
+                     unpack_iq4_k(lut, qs1.z >> shift0, is_hi_table2),
+                     unpack_iq4_k(lut, qs1.w >> shift0, is_hi_table2));
     qs_a[3] = (int4)(unpack_iq4_k(lut, qs1.x >> shift1, is_hi_table3),
-                      unpack_iq4_k(lut, qs1.y >> shift1, is_hi_table3),
-                      unpack_iq4_k(lut, qs1.z >> shift1, is_hi_table3),
-                      unpack_iq4_k(lut, qs1.w >> shift1, is_hi_table3));
+                     unpack_iq4_k(lut, qs1.y >> shift1, is_hi_table3),
+                     unpack_iq4_k(lut, qs1.z >> shift1, is_hi_table3),
+                     unpack_iq4_k(lut, qs1.w >> shift1, is_hi_table3));
 }
 #define SG_A_SHAPE_32x2
 #endif
@@ -997,21 +970,21 @@ static inline void rm_prepare_a_k32x2_iter_shifted(const __global A_TYPE * weigh
     const bool is_hi_table3 = (bool)(scale1 & (uint16_t)(1u));
 
     qs_a[0] = (int4)(unpack_iq4_k(lut, qs0.x >> shift0, is_hi_table0),
-                      unpack_iq4_k(lut, qs0.y >> shift0, is_hi_table0),
-                      unpack_iq4_k(lut, qs0.z >> shift0, is_hi_table0),
-                      unpack_iq4_k(lut, qs0.w >> shift0, is_hi_table0));
+                     unpack_iq4_k(lut, qs0.y >> shift0, is_hi_table0),
+                     unpack_iq4_k(lut, qs0.z >> shift0, is_hi_table0),
+                     unpack_iq4_k(lut, qs0.w >> shift0, is_hi_table0));
     qs_a[1] = (int4)(unpack_iq4_k(lut, qs0.x >> shift1, is_hi_table1),
-                      unpack_iq4_k(lut, qs0.y >> shift1, is_hi_table1),
-                      unpack_iq4_k(lut, qs0.z >> shift1, is_hi_table1),
-                      unpack_iq4_k(lut, qs0.w >> shift1, is_hi_table1));
+                     unpack_iq4_k(lut, qs0.y >> shift1, is_hi_table1),
+                     unpack_iq4_k(lut, qs0.z >> shift1, is_hi_table1),
+                     unpack_iq4_k(lut, qs0.w >> shift1, is_hi_table1));
     qs_a[2] = (int4)(unpack_iq4_k(lut, qs1.x >> shift0, is_hi_table2),
-                      unpack_iq4_k(lut, qs1.y >> shift0, is_hi_table2),
-                      unpack_iq4_k(lut, qs1.z >> shift0, is_hi_table2),
-                      unpack_iq4_k(lut, qs1.w >> shift0, is_hi_table2));
+                     unpack_iq4_k(lut, qs1.y >> shift0, is_hi_table2),
+                     unpack_iq4_k(lut, qs1.z >> shift0, is_hi_table2),
+                     unpack_iq4_k(lut, qs1.w >> shift0, is_hi_table2));
     qs_a[3] = (int4)(unpack_iq4_k(lut, qs1.x >> shift1, is_hi_table3),
-                      unpack_iq4_k(lut, qs1.y >> shift1, is_hi_table3),
-                      unpack_iq4_k(lut, qs1.z >> shift1, is_hi_table3),
-                      unpack_iq4_k(lut, qs1.w >> shift1, is_hi_table3));
+                     unpack_iq4_k(lut, qs1.y >> shift1, is_hi_table3),
+                     unpack_iq4_k(lut, qs1.z >> shift1, is_hi_table3),
+                     unpack_iq4_k(lut, qs1.w >> shift1, is_hi_table3));
 }
 #define SG_A_SHAPE_32x2
 #define SG_A_SCALE_SHIFTED
@@ -1025,12 +998,10 @@ static inline void rm_prepare_a_k32x2_iter(const __global A_TYPE * weights, __lo
     const bool is_high_half = (bool)(laneid & (uint16_t)(8));
     const uint32_t qs_offset = block_byte_offset + 6u + (ib32 << 3u);
     const uint32_t qh_offset = block_byte_offset + 70u + (is_high_half ? 8u : 0u);
-    const uint2 qs0 = (uint2)(iqks_load_u32(weights, qs_offset +  0u),
-                             iqks_load_u32(weights, qs_offset +  4u));
-    const uint2 qs1 = (uint2)(iqks_load_u32(weights, qs_offset +  8u),
-                             iqks_load_u32(weights, qs_offset + 12u));
-    const uint2 qh_raw = (uint2)(iqks_load_u32(weights, qh_offset + 0u),
-                                iqks_load_u32(weights, qh_offset + 4u));
+    const uint4 qs_raw = u16_load_u32v4((const __global uint16_t *) ((const __global uint8_t *) weights + qs_offset));
+    const uint2 qs0 = qs_raw.xy;
+    const uint2 qs1 = qs_raw.zw;
+    const uint2 qh_raw = u16_load_u32v2((const __global uint16_t *) ((const __global uint8_t *) weights + qh_offset));
     const uint2 qh_raw_xor = shuffle_xor_uint2(qh_raw, 8u);
     const uint2 qh0 = is_high_half ? qh_raw_xor : qh_raw;
     const uint2 qh1 = is_high_half ? qh_raw : qh_raw_xor;
@@ -1066,14 +1037,10 @@ static inline void rm_prepare_a_k32x2_iter_shifted(const __global A_TYPE * weigh
     const uint32_t qs_offset = block_byte_offset + 6u + (ib32 << 3u);
     const uint32_t qh_offset = block_byte_offset + 70u + (is_high_half ? 8u : 0u);
 
-    const uint32_t qs_offset0 = qs_offset + (is_odd_row ? 8u : 0u);
-    const uint32_t qs_offset1 = qs_offset + (is_odd_row ? 0u : 8u);
-    const uint2 qs0 = (uint2)(iqks_load_u32(weights, qs_offset0 + 0u),
-                            iqks_load_u32(weights, qs_offset0 + 4u));
-    const uint2 qs1 = (uint2)(iqks_load_u32(weights, qs_offset1 + 0u),
-                            iqks_load_u32(weights, qs_offset1 + 4u));
-    const uint2 qh_raw = (uint2)(iqks_load_u32(weights, qh_offset + 0u),
-                               iqks_load_u32(weights, qh_offset + 4u));
+    const uint4 qs_raw = u16_load_u32v4((const __global uint16_t *) ((const __global uint8_t *) weights + qs_offset));
+    const uint2 qs0 = is_odd_row ? qs_raw.zw : qs_raw.xy;
+    const uint2 qs1 = is_odd_row ? qs_raw.xy : qs_raw.zw;
+    const uint2 qh_raw = u16_load_u32v2((const __global uint16_t *) ((const __global uint8_t *) weights + qh_offset));
     const uint2 qh_raw_xor = shuffle_xor_uint2(qh_raw, 8u);
     const bool swap_qh = is_high_half != is_odd_row;
     const uint2 qh0 = swap_qh ? qh_raw_xor : qh_raw;
@@ -1200,21 +1167,21 @@ static inline void rm_prepare_a_k32x2_iter_shifted(const __global A_TYPE * weigh
     const bool is_high_table3 = is_high_table2;
 
     qs_a[0] = (int4)(unpack_iq5_k(lut, is_high_first ? (qs0.x >> 4u) : qs0.x, is_high_first ? (qh_shifted0.x << 3u) : (qh_shifted0.x << 4u), is_high_table0),
-                      unpack_iq5_k(lut, is_high_first ? (qs0.y >> 4u) : qs0.y, is_high_first ? (qh_shifted0.y << 3u) : (qh_shifted0.y << 4u), is_high_table0),
-                      unpack_iq5_k(lut, is_high_first ? (qs0.z >> 4u) : qs0.z, is_high_first ? (qh_shifted0.z << 3u) : (qh_shifted0.z << 4u), is_high_table0),
-                      unpack_iq5_k(lut, is_high_first ? (qs0.w >> 4u) : qs0.w, is_high_first ? (qh_shifted0.w << 3u) : (qh_shifted0.w << 4u), is_high_table0));
+                     unpack_iq5_k(lut, is_high_first ? (qs0.y >> 4u) : qs0.y, is_high_first ? (qh_shifted0.y << 3u) : (qh_shifted0.y << 4u), is_high_table0),
+                     unpack_iq5_k(lut, is_high_first ? (qs0.z >> 4u) : qs0.z, is_high_first ? (qh_shifted0.z << 3u) : (qh_shifted0.z << 4u), is_high_table0),
+                     unpack_iq5_k(lut, is_high_first ? (qs0.w >> 4u) : qs0.w, is_high_first ? (qh_shifted0.w << 3u) : (qh_shifted0.w << 4u), is_high_table0));
     qs_a[1] = (int4)(unpack_iq5_k(lut, is_high_first ? (qs1.x >> 4u) : qs1.x, is_high_first ? (qh_shifted1.x << 3u) : (qh_shifted1.x << 4u), is_high_table1),
-                      unpack_iq5_k(lut, is_high_first ? (qs1.y >> 4u) : qs1.y, is_high_first ? (qh_shifted1.y << 3u) : (qh_shifted1.y << 4u), is_high_table1),
-                      unpack_iq5_k(lut, is_high_first ? (qs1.z >> 4u) : qs1.z, is_high_first ? (qh_shifted1.z << 3u) : (qh_shifted1.z << 4u), is_high_table1),
-                      unpack_iq5_k(lut, is_high_first ? (qs1.w >> 4u) : qs1.w, is_high_first ? (qh_shifted1.w << 3u) : (qh_shifted1.w << 4u), is_high_table1));
+                     unpack_iq5_k(lut, is_high_first ? (qs1.y >> 4u) : qs1.y, is_high_first ? (qh_shifted1.y << 3u) : (qh_shifted1.y << 4u), is_high_table1),
+                     unpack_iq5_k(lut, is_high_first ? (qs1.z >> 4u) : qs1.z, is_high_first ? (qh_shifted1.z << 3u) : (qh_shifted1.z << 4u), is_high_table1),
+                     unpack_iq5_k(lut, is_high_first ? (qs1.w >> 4u) : qs1.w, is_high_first ? (qh_shifted1.w << 3u) : (qh_shifted1.w << 4u), is_high_table1));
     qs_a[2] = (int4)(unpack_iq5_k(lut, is_high_first ? qs0.x : (qs0.x >> 4u), is_high_first ? (qh_shifted0.x << 4u) : (qh_shifted0.x << 3u), is_high_table2),
-                      unpack_iq5_k(lut, is_high_first ? qs0.y : (qs0.y >> 4u), is_high_first ? (qh_shifted0.y << 4u) : (qh_shifted0.y << 3u), is_high_table2),
-                      unpack_iq5_k(lut, is_high_first ? qs0.z : (qs0.z >> 4u), is_high_first ? (qh_shifted0.z << 4u) : (qh_shifted0.z << 3u), is_high_table2),
-                      unpack_iq5_k(lut, is_high_first ? qs0.w : (qs0.w >> 4u), is_high_first ? (qh_shifted0.w << 4u) : (qh_shifted0.w << 3u), is_high_table2));
+                     unpack_iq5_k(lut, is_high_first ? qs0.y : (qs0.y >> 4u), is_high_first ? (qh_shifted0.y << 4u) : (qh_shifted0.y << 3u), is_high_table2),
+                     unpack_iq5_k(lut, is_high_first ? qs0.z : (qs0.z >> 4u), is_high_first ? (qh_shifted0.z << 4u) : (qh_shifted0.z << 3u), is_high_table2),
+                     unpack_iq5_k(lut, is_high_first ? qs0.w : (qs0.w >> 4u), is_high_first ? (qh_shifted0.w << 4u) : (qh_shifted0.w << 3u), is_high_table2));
     qs_a[3] = (int4)(unpack_iq5_k(lut, is_high_first ? qs1.x : (qs1.x >> 4u), is_high_first ? (qh_shifted1.x << 4u) : (qh_shifted1.x << 3u), is_high_table3),
-                      unpack_iq5_k(lut, is_high_first ? qs1.y : (qs1.y >> 4u), is_high_first ? (qh_shifted1.y << 4u) : (qh_shifted1.y << 3u), is_high_table3),
-                      unpack_iq5_k(lut, is_high_first ? qs1.z : (qs1.z >> 4u), is_high_first ? (qh_shifted1.z << 4u) : (qh_shifted1.z << 3u), is_high_table3),
-                      unpack_iq5_k(lut, is_high_first ? qs1.w : (qs1.w >> 4u), is_high_first ? (qh_shifted1.w << 4u) : (qh_shifted1.w << 3u), is_high_table3));
+                     unpack_iq5_k(lut, is_high_first ? qs1.y : (qs1.y >> 4u), is_high_first ? (qh_shifted1.y << 4u) : (qh_shifted1.y << 3u), is_high_table3),
+                     unpack_iq5_k(lut, is_high_first ? qs1.z : (qs1.z >> 4u), is_high_first ? (qh_shifted1.z << 4u) : (qh_shifted1.z << 3u), is_high_table3),
+                     unpack_iq5_k(lut, is_high_first ? qs1.w : (qs1.w >> 4u), is_high_first ? (qh_shifted1.w << 4u) : (qh_shifted1.w << 3u), is_high_table3));
 }
 #define SG_A_SHAPE_32x2
 #endif

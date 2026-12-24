@@ -80,7 +80,7 @@ static inline __attribute__((overloadable)) float icl_bf16_to_fp32(ushort value)
 }
 
 #ifdef cl_intel_bfloat16_conversions
-#define DEFINE_BF16_CONVERSIONS_VEC(width) \
+# define DEFINE_BF16_CONVERSIONS_VEC(width) \
 static inline __attribute__((overloadable)) ushort##width icl_fp32_to_bf16(float##width values) { \
     return intel_convert_bfloat16##width##_as_ushort##width(values); \
 } \
@@ -88,7 +88,7 @@ static inline __attribute__((overloadable)) float##width icl_bf16_to_fp32(ushort
     return intel_convert_as_bfloat16##width##_float##width(values); \
 }
 #else
-#define DEFINE_BF16_CONVERSIONS_VEC(width) \
+# define DEFINE_BF16_CONVERSIONS_VEC(width) \
 static inline __attribute__((overloadable)) ushort##width icl_fp32_to_bf16(float##width values) { \
     ushort##width result; \
     for (uint element = 0; element < width; ++element) { \
@@ -118,35 +118,35 @@ GENERATE_ALL_VEC(DEFINE_BF16_CONVERSIONS_VEC)
     (((revision) & 0x3fu) | (((reserved) & 0xffu) << 6u) | (((release) & 0xffu) << 14u) | (((architecture) & 0x3ffu) << 22u))
 
 #if defined(INTEL_IP_VERSION) && INTEL_IP_VERSION >= INTEL_PACK_IP_VERSION(12, 55, 0, 0)
-#define USE_LSC 1
+# define USE_LSC 1
 #endif
 #ifndef USE_LSC
-#define USE_LSC 0
+# define USE_LSC 0
 #endif
 
 #define OPENCL_UNROLL _Pragma("unroll")
 
 #if defined(cl_khr_expect_assume) && defined(__has_builtin)
-#if __has_builtin(__builtin_assume)
-#define OPENCL_ASSUME(condition) __builtin_assume(condition)
-#endif
+# if __has_builtin(__builtin_assume)
+#   define OPENCL_ASSUME(condition) __builtin_assume(condition)
+# endif
 #endif
 #ifndef OPENCL_ASSUME
-#define OPENCL_ASSUME(condition) ((void)0)
+# define OPENCL_ASSUME(condition) ((void)0)
 #endif
 
 #ifdef cl_khr_subgroups
-#pragma OPENCL EXTENSION cl_khr_subgroups : enable
+# pragma OPENCL EXTENSION cl_khr_subgroups : enable
 #elif defined(cl_intel_subgroups)
-#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+# pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #endif
 
 #ifdef cl_intel_subgroups
-#pragma OPENCL EXTENSION cl_intel_subgroups : enable
-#define sub_group_shuffle intel_sub_group_shuffle
-#define sub_group_shuffle_xor intel_sub_group_shuffle_xor
-#define shuffle_xor_int4 intel_sub_group_shuffle_xor
-#define shuffle_xor_uint2 intel_sub_group_shuffle_xor
+# pragma OPENCL EXTENSION cl_intel_subgroups : enable
+# define sub_group_shuffle intel_sub_group_shuffle
+# define sub_group_shuffle_xor intel_sub_group_shuffle_xor
+# define shuffle_xor_int4 intel_sub_group_shuffle_xor
+# define shuffle_xor_uint2 intel_sub_group_shuffle_xor
 #elif defined(cl_khr_subgroup_shuffle)
 static inline int4 shuffle_xor_int4(int4 value, uint32_t mask) {
     return (int4)(sub_group_shuffle_xor(value.x, mask), sub_group_shuffle_xor(value.y, mask),
@@ -157,13 +157,40 @@ static inline uint2 shuffle_xor_uint2(uint2 value, uint32_t mask) {
     return (uint2)(sub_group_shuffle_xor(value.x, mask), sub_group_shuffle_xor(value.y, mask));
 }
 #else
-#error "ICL requires subgroup shuffle support"
+# error "ICL requires subgroup shuffle support"
 #endif
+
 
 #if defined(INTEL_IP_VERSION)
 
+// Requires SIMD16 and 32B GRF. Reads up to 20 bytes from ptr rounded down to 4 bytes.
+static inline uint4 u16_load_u32v4_extra(const __global uint16_t * ptr) {
+    const __global uint32_t * aligned = (const __global uint32_t *) ((uintptr_t) ptr & ~(uintptr_t) 3);
+    uint4 data4 = vload4(0, aligned);
+    const uint32_t tail = aligned[4];
+    const uint16_t ptrtail = (uint16_t) (uintptr_t) ptr;
+    __asm__("{\n"
+        ".decl data_ud v_type=G type=ud num_elts=64 align=GRF alias=<%0, 0>\n"
+        ".decl data_uw v_type=G type=uw num_elts=128 align=GRF alias=<%0, 0>\n"
+        ".decl tail_uw v_type=G type=uw num_elts=32 align=GRF alias=<%1, 0>\n"
+        ".decl shl16 v_type=G type=ud num_elts=1 align=dword\n"
+        ".decl mis v_type=G type=uw num_elts=16 align=GRF\n"
+        ".decl P_mis v_type=P num_elts=16\n"
+        "and (M1, 16) mis(0,0)<1> %2(0,0)<1;1,0> 0x2:uw\n"
+        "cmp.ne (M1, 16) P_mis mis(0,0)<1;1,0> 0x0:uw\n"
+        "not (M1_NM, 1) shl16(0,0)<1> 0xfffeffff:ud\n"
+        "(P_mis) mad (M1, 16) data_ud(0,0)<1> data_uw(2,0)<2;1,0> shl16(0,0)<0;1,0> data_uw(0,1)<2;1,0>\n"
+        "(P_mis) mad (M1, 16) data_ud(2,0)<1> data_uw(4,0)<2;1,0> shl16(0,0)<0;1,0> data_uw(2,1)<2;1,0>\n"
+        "(P_mis) mad (M1, 16) data_ud(4,0)<1> data_uw(6,0)<2;1,0> shl16(0,0)<0;1,0> data_uw(4,1)<2;1,0>\n"
+        "(P_mis) mad (M1, 16) data_ud(6,0)<1> tail_uw(0,0)<2;1,0> shl16(0,0)<0;1,0> data_uw(6,1)<2;1,0>\n"
+        "}\n"
+        : "+rw"(data4)
+        : "rw"(tail), "rw"(ptrtail));
+    return data4;
+}
+
 // Broadcast value from lane index (0-3) of the caller's quad.
-#define DEFINE_QUAD_BROADCAST(TYPE) \
+# define DEFINE_QUAD_BROADCAST(TYPE) \
 static inline __attribute__((overloadable)) TYPE quad_broadcast(TYPE value, uint32_t index) { \
     TYPE result; \
     switch (index) { \
@@ -207,6 +234,70 @@ static inline int quad_broadcast(int value, uint32_t index) {
 #endif
 
 
+static inline uint4 u16_load_u32v4(const __global uint16_t * ptr) {
+#if defined(INTEL_IP_VERSION)
+# if 1
+    return u16_load_u32v4_extra(ptr);
+# elif USE_LSC
+    float4 ret;
+    __asm__("{\n"
+        ".decl ld_lo v_type=G type=uq num_elts=16 align=GRF\n"
+        ".decl ld_hi v_type=G type=uq num_elts=16 align=GRF\n"
+        ".decl ld_lo_f v_type=G type=f num_elts=32 align=GRF alias=<ld_lo, 0>\n"
+        ".decl ld_hi_f v_type=G type=f num_elts=32 align=GRF alias=<ld_hi, 0>\n"
+        "lsc_load.ugm (M1, 16) ld_lo:d64 flat[%4.0]:a64\n"
+        "lsc_load.ugm (M1, 16) ld_hi:d64 flat[%4.0+0x8]:a64\n"
+        "mov (M1, 16) %0(0,0)<1> ld_lo_f(0,0)<2;1,0>\n"
+        "mov (M1, 16) %1(0,0)<1> ld_lo_f(0,1)<2;1,0>\n"
+        "mov (M1, 16) %2(0,0)<1> ld_hi_f(0,0)<2;1,0>\n"
+        "mov (M1, 16) %3(0,0)<1> ld_hi_f(0,1)<2;1,0>\n"
+        "}\n"
+        : "=rw"(ret.x), "=rw"(ret.y), "=rw"(ret.z), "=rw"(ret.w)
+        : "rw"((ulong) ptr));
+    return as_uint4(ret);
+# else
+    const __global uint8_t * bytes = (const __global uint8_t *) ptr;
+    return (uint4)(as_uint(vload4(0, bytes)),
+                   as_uint(vload4(1, bytes)),
+                   as_uint(vload4(2, bytes)),
+                   as_uint(vload4(3, bytes)));
+# endif
+#else
+    return (uint4)(as_uint((ushort2)(ptr[0], ptr[1])),
+                   as_uint((ushort2)(ptr[2], ptr[3])),
+                   as_uint((ushort2)(ptr[4], ptr[5])),
+                   as_uint((ushort2)(ptr[6], ptr[7])));
+#endif
+}
+
+static inline uint2 u16_load_u32v2(const __global uint16_t * ptr) {
+#if defined(INTEL_IP_VERSION)
+# if USE_LSC
+    float2 ret;
+    __asm__("{\n"
+        ".decl ld_q v_type=G type=uq num_elts=16 align=GRF\n"
+        ".decl ld_f v_type=G type=f num_elts=32 align=GRF alias=<ld_q, 0>\n"
+        "lsc_load.ugm (M1, 16) ld_q:d64 flat[%2.0]:a64\n"
+        "mov (M1, 16) %0(0,0)<1> ld_f(0,0)<2;1,0>\n"
+        "mov (M1, 16) %1(0,0)<1> ld_f(0,1)<2;1,0>\n"
+        "}\n"
+        : "=rw"(ret.x), "=rw"(ret.y)
+        : "rw"((ulong) ptr));
+    return as_uint2(ret);
+# else
+    const __global uint8_t * bytes = (const __global uint8_t *) ptr;
+    return (uint2)(as_uint(vload4(0, bytes)), as_uint(vload4(1, bytes)));
+# endif
+#else
+    return (uint2)(as_uint((ushort2)(ptr[0], ptr[1])), as_uint((ushort2)(ptr[2], ptr[3])));
+#endif
+}
+
+static inline uint32_t u16_loadu_u32(const __global uint16_t * ptr) {
+    return as_uint(vload4(0, ((const __global uint8_t *) ptr)));
+}
+
+
 static inline uint32_t bitfieldExtract(uint32_t bits, uint32_t offset, uint32_t count) {
 #ifdef cl_khr_extended_bit_ops
     return bitfield_extract_unsigned(bits, offset, count);
@@ -224,4 +315,5 @@ static inline float clustered_add4(float value) {
 #endif
 }
 
-#endif
+
+#endif // GGML_ICL_OPENCL_COMMON_CL
