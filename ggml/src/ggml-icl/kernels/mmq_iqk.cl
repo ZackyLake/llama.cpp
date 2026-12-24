@@ -748,14 +748,12 @@ static inline void rm_prepare_a_k16x4_iter(const __global A_TYPE * weights, __lo
     const uint16_t qh_offset = is_high_16 ? (uint16_t)(16) : (uint16_t)(0);
     const uint32_t qs_offset_bytes = block_byte_offset + 6u + qs_offset;
     const uint32_t qh_offset_bytes = block_byte_offset + 70u + qh_offset;
-    const uint32_t ql0 = as_uint((ushort2)(iqks_load_u16(weights, qs_offset_bytes      ), iqks_load_u16(weights, qs_offset_bytes +  2u)));
-    const uint32_t ql1 = as_uint((ushort2)(iqks_load_u16(weights, qs_offset_bytes +  4u), iqks_load_u16(weights, qs_offset_bytes +  6u)));
-    const uint32_t ql2 = as_uint((ushort2)(iqks_load_u16(weights, qs_offset_bytes +  8u), iqks_load_u16(weights, qs_offset_bytes + 10u)));
-    const uint32_t ql3 = as_uint((ushort2)(iqks_load_u16(weights, qs_offset_bytes + 12u), iqks_load_u16(weights, qs_offset_bytes + 14u)));
-    const uint32_t h_0 = as_uint((ushort2)(iqks_load_u16(weights, qh_offset_bytes + (is_high_half ?  8u :  0u)),
-                                         iqks_load_u16(weights, qh_offset_bytes + (is_high_half ? 10u :  2u))));
-    const uint32_t h_1 = as_uint((ushort2)(iqks_load_u16(weights, qh_offset_bytes + (is_high_half ? 12u :  4u)),
-                                         iqks_load_u16(weights, qh_offset_bytes + (is_high_half ? 14u :  6u))));
+    const uint32_t ql0 = iqks_load_u32(weights, qs_offset_bytes);
+    const uint32_t ql1 = iqks_load_u32(weights, qs_offset_bytes +  4u);
+    const uint32_t ql2 = iqks_load_u32(weights, qs_offset_bytes +  8u);
+    const uint32_t ql3 = iqks_load_u32(weights, qs_offset_bytes + 12u);
+    const uint32_t h_0 = iqks_load_u32(weights, qh_offset_bytes + (is_high_half ?  8u :  0u));
+    const uint32_t h_1 = iqks_load_u32(weights, qh_offset_bytes + (is_high_half ? 12u :  4u));
     const uint32_t h_0_xor = sub_group_shuffle_xor(h_0, 8u);
     const uint32_t h_1_xor = sub_group_shuffle_xor(h_1, 8u);
     const uint32_t qh0 = is_high_half ? h_0_xor : h_0;
@@ -792,14 +790,12 @@ static inline void rm_prepare_a_k16x4_iter_shifted(const __global A_TYPE * weigh
     const uint16_t qh_offset = is_high_16 ? (uint16_t)(16) : (uint16_t)(0);
     const uint32_t qs_offset_bytes = block_byte_offset +  6u + qs_offset;
     const uint32_t qh_offset_bytes = block_byte_offset + 70u + qh_offset;
-    const uint32_t ql0 = as_uint((ushort2)(iqks_load_u16(weights, qs_offset_bytes      ), iqks_load_u16(weights, qs_offset_bytes +  2u)));
-    const uint32_t ql1 = as_uint((ushort2)(iqks_load_u16(weights, qs_offset_bytes +  4u), iqks_load_u16(weights, qs_offset_bytes +  6u)));
-    const uint32_t ql2 = as_uint((ushort2)(iqks_load_u16(weights, qs_offset_bytes +  8u), iqks_load_u16(weights, qs_offset_bytes + 10u)));
-    const uint32_t ql3 = as_uint((ushort2)(iqks_load_u16(weights, qs_offset_bytes + 12u), iqks_load_u16(weights, qs_offset_bytes + 14u)));
-    const uint32_t h_0 = as_uint((ushort2)(iqks_load_u16(weights, qh_offset_bytes + (is_high_half ?  8u :  0u)),
-                                      iqks_load_u16(weights, qh_offset_bytes + (is_high_half ? 10u :  2u))));
-    const uint32_t h_1 = as_uint((ushort2)(iqks_load_u16(weights, qh_offset_bytes + (is_high_half ? 12u :  4u)),
-                                      iqks_load_u16(weights, qh_offset_bytes + (is_high_half ? 14u :  6u))));
+    const uint32_t ql0 = iqks_load_u32(weights, qs_offset_bytes);
+    const uint32_t ql1 = iqks_load_u32(weights, qs_offset_bytes +  4u);
+    const uint32_t ql2 = iqks_load_u32(weights, qs_offset_bytes +  8u);
+    const uint32_t ql3 = iqks_load_u32(weights, qs_offset_bytes + 12u);
+    const uint32_t h_0 = iqks_load_u32(weights, qh_offset_bytes + (is_high_half ?  8u :  0u));
+    const uint32_t h_1 = iqks_load_u32(weights, qh_offset_bytes + (is_high_half ? 12u :  4u));
     const uint32_t h_0_xor = sub_group_shuffle_xor(h_0, 8u);
     const uint32_t h_1_xor = sub_group_shuffle_xor(h_1, 8u);
     const uint32_t qh0 = is_high_half ? h_0_xor : h_0;
