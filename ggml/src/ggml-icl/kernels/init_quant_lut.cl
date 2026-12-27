@@ -125,8 +125,8 @@ static inline __attribute__((overloadable)) int32_t unpack_iq3_k(__local iqk_lut
 }
 
 #elif defined(DATA_A_IQ4_K) || defined(DATA_A_IQ4_KSS) || defined(DATA_A_IQ4_KS)
-typedef uint16_t iqk_lut;
-#define IQK_LUT_SIZE 512
+typedef uint32_t iqk_lut;
+#define IQK_LUT_SIZE 256
 __constant int8_t kvalues_iq4_k_const[32] = {
     (int8_t)(-127), (int8_t)(-104), (int8_t)(-83), (int8_t)(-65), (int8_t)(-49), (int8_t)(-35), (int8_t)(-22), (int8_t)(-10), (int8_t)(1), (int8_t)(13), (int8_t)(25), (int8_t)(38), (int8_t)(53), (int8_t)(69), (int8_t)(89), (int8_t)(113),
     (int8_t)(-123), (int8_t)(-100), (int8_t)(-79), (int8_t)(-61), (int8_t)(-45), (int8_t)(-31), (int8_t)(-18), (int8_t)(-6), (int8_t)(5), (int8_t)(17), (int8_t)(29), (int8_t)(42), (int8_t)(57), (int8_t)(73), (int8_t)(93), (int8_t)(117)
@@ -145,22 +145,25 @@ static inline void init_iq4k_table(__local iqk_lut * lut) {
         const uint16_t high_value_lo = (uint16_t)(packed >> ((laneid & 0x3u) << 3u)) << 8u;
         const uint16_t high_value_hi = high_value_lo + (uint16_t)(0x0400u);
 
-        const uint32_t index = laneid * 16u;
-        OPENCL_UNROLL for (uint32_t i = 0; i < 16u; ++i) {
-            lut[index + i] = high_value_lo | (uint16_t)((uint8_t)(kvalues_iq4_k_const[i]));
-        }
-        OPENCL_UNROLL for (uint32_t i = 0; i < 16u; ++i) {
-            lut[256u + index + i] = high_value_hi | (uint16_t)((uint8_t)(kvalues_iq4_k_const[i + 16u]));
+        const uint32_t index = laneid * 8u;
+        OPENCL_UNROLL for (uint32_t i = 0; i < 8u; ++i) {
+            lut[index + i] = as_uint((ushort2)(
+                high_value_lo | (uint16_t)((uint8_t)(kvalues_iq4_k_const[2u * i])),
+                high_value_lo | (uint16_t)((uint8_t)(kvalues_iq4_k_const[2u * i + 1u]))));
+            lut[128u + index + i] = as_uint((ushort2)(
+                high_value_hi | (uint16_t)((uint8_t)(kvalues_iq4_k_const[2u * i + 16u])),
+                high_value_hi | (uint16_t)((uint8_t)(kvalues_iq4_k_const[2u * i + 17u]))));
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 }
 
 static inline __attribute__((overloadable)) int32_t unpack_iq4_k(__local iqk_lut * lut, uint32_t values, bool is_hi_table) {
+    const __local uint16_t * lut_u16 = (__local uint16_t *)lut;
     const uint32_t table_base = is_hi_table ? 256u : 0u;
     const uint32_t index0 = table_base + dot_4x8packed_uu_uint(values & 0x00000F0Fu, 0x00001001u);
     const uint32_t index1 = table_base + dot_4x8packed_uu_uint(values & 0x0F0F0000u, 0x10010000u);
-    return (int32_t)(as_uint((ushort2)(lut[index0], lut[index1])));
+    return (int32_t)(pack_u16v2(lut_u16[index0], lut_u16[index1]));
 }
 
 static inline __attribute__((overloadable)) int32_t unpack_iq4_k(__local iqk_lut * lut, uint32_t values, uint32_t shift, bool is_hi_table) {
@@ -168,8 +171,8 @@ static inline __attribute__((overloadable)) int32_t unpack_iq4_k(__local iqk_lut
 }
 
 #elif defined(DATA_A_IQ5_K) || defined(DATA_A_IQ5_KS)
-typedef uint16_t iqk_lut;
-#define IQK_LUT_SIZE 1024
+typedef uint32_t iqk_lut;
+#define IQK_LUT_SIZE 512
 __constant int8_t kvalues_iq5_k_const[64] = {
     (int8_t)(-126), (int8_t)(-114), (int8_t)(-103), (int8_t)(-92), (int8_t)(-83), (int8_t)(-74), (int8_t)(-65), (int8_t)(-57), (int8_t)(-50), (int8_t)(-43), (int8_t)(-36), (int8_t)(-30), (int8_t)(-24), (int8_t)(-18), (int8_t)(-12), (int8_t)(-6),
     (int8_t)(-1), (int8_t)(5), (int8_t)(11), (int8_t)(17), (int8_t)(23), (int8_t)(29), (int8_t)(36), (int8_t)(43), (int8_t)(51), (int8_t)(59), (int8_t)(68), (int8_t)(77), (int8_t)(87), (int8_t)(97), (int8_t)(109), (int8_t)(121),
@@ -199,9 +202,11 @@ static inline void init_iq5k_table(__local iqk_lut * lut) {
         const uint16_t high_value =
             ((uint16_t)(packed >> ((i & 0x3u) << 3u)) << 8u) ^ (uint16_t)(0x8000u);
 
-        const uint32_t index = i * 32u;
-        OPENCL_UNROLL for (uint32_t j = 0; j < 32u; ++j) {
-            lut[index + j] = high_value | (uint16_t)((uint8_t)(kvalues_iq5_k_const[j]) ^ (uint8_t)(0x80u));
+        const uint32_t index = i * 16u;
+        OPENCL_UNROLL for (uint32_t j = 0; j < 16u; ++j) {
+            const uint16_t value_lo = high_value | (uint16_t)((uint8_t)(kvalues_iq5_k_const[2u * j]) ^ (uint8_t)(0x80u));
+            const uint16_t value_hi = high_value | (uint16_t)((uint8_t)(kvalues_iq5_k_const[2u * j + 1u]) ^ (uint8_t)(0x80u));
+            lut[index + j] = as_uint((ushort2)(value_lo, value_hi));
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -211,7 +216,8 @@ static inline __attribute__((overloadable)) int32_t unpack_iq5_k(__local iqk_lut
     const uint32_t indexes = (ql & 0x0F0F0F0Fu) | (qh & 0x10101010u);
     const uint32_t index0 = dot_4x8packed_uu_uint(indexes & 0x1f1fu, 0x00002001u); // WA for intel bug
     const uint32_t index1 = dot_4x8packed_uu_uint(indexes, 0x20010000u);
-    const uint32_t values_lut = as_uint((ushort2)(lut[index0], lut[index1]));
+    const __local uint16_t * lut_u16 = (__local uint16_t *)lut;
+    const uint32_t values_lut = pack_u16v2(lut_u16[index0], lut_u16[index1]);
     return (int32_t)((values_lut + (is_high_table ? 0x02020202u : 0u)) ^ 0x80808080u);
 }
 

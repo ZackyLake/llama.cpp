@@ -162,6 +162,43 @@ static inline uint2 shuffle_xor_uint2(uint2 value, uint32_t mask) {
 
 
 #if defined(INTEL_IP_VERSION)
+# define PREPARE_MAD_COMBINE() \
+        ".decl shr_value v_type=G type=ud num_elts=1\n" \
+        ".decl bit_value v_type=G type=ud num_elts=1\n" \
+        "shr (M1_NM, 1) shr_value(0,0)<1> 0xFFFFFFFF:ud V3(0,0)<0;1,0>\n" \
+        "and (M1_NM, 1) bit_value(0,0)<1> shr_value(0,0)<0;1,0> 0x1:ud\n"
+# if USE_LSC
+#   define PREPARE_MAD_SHL16() \
+        ".decl shl16 v_type=G type=ud num_elts=1 align=dword\n" \
+        "shl (M1_NM, 1) shl16(0,0)<1> bit_value(0,0)<0;1,0> 0x10:ud\n"
+#   define MAD_SHL16_ARG "shl16(0,0)<0;1,0>"
+# else // WA for missing swap fix in mad, see https://github.com/intel/intel-graphics-compiler/commit/75b46bbc7d53989a9cdf98ab6a04e55524806981
+#   define PREPARE_MAD_SHL16() \
+        ".decl shl16 v_type=G type=ud num_elts=16 align=GRF\n" \
+        "shl (M1, 16) shl16(0,0)<1> bit_value(0,0)<0;1,0> 0x10:ud\n"
+#   define MAD_SHL16_ARG "shl16(0,0)<1;1,0>"
+# endif
+#endif
+
+static inline uint32_t pack_u16v2(uint16_t low, uint16_t high) {
+#if defined(INTEL_IP_VERSION)
+    uint32_t result;
+
+    __asm__("{\n"
+        PREPARE_MAD_COMBINE()
+        PREPARE_MAD_SHL16()
+        "mad (M1, 16) %0(0,0)<1> %2(0,0)<1;1,0> " MAD_SHL16_ARG " %1(0,0)<1;1,0>\n"
+        "}\n"
+        : "=rw"(result)
+        : "rw"(low), "rw"(high));
+
+    return result;
+#else
+    return as_uint((ushort2)(low, high));
+#endif
+}
+
+#if defined(INTEL_IP_VERSION)
 
 // Requires SIMD16 and 32B GRF. Reads up to 20 bytes from ptr rounded down to 4 bytes.
 static inline uint4 u16_load_u32v4_extra(const __global uint16_t * ptr) {
@@ -170,19 +207,32 @@ static inline uint4 u16_load_u32v4_extra(const __global uint16_t * ptr) {
     const uint32_t tail = aligned[4];
     const uint16_t ptrtail = (uint16_t) (uintptr_t) ptr;
     __asm__("{\n"
-        ".decl data_ud v_type=G type=ud num_elts=64 align=GRF alias=<%0, 0>\n"
-        ".decl data_uw v_type=G type=uw num_elts=128 align=GRF alias=<%0, 0>\n"
-        ".decl tail_uw v_type=G type=uw num_elts=32 align=GRF alias=<%1, 0>\n"
-        ".decl shl16 v_type=G type=ud num_elts=1 align=dword\n"
         ".decl mis v_type=G type=uw num_elts=16 align=GRF\n"
         ".decl P_mis v_type=P num_elts=16\n"
         "and (M1, 16) mis(0,0)<1> %2(0,0)<1;1,0> 0x2:uw\n"
         "cmp.ne (M1, 16) P_mis mis(0,0)<1;1,0> 0x0:uw\n"
-        "not (M1_NM, 1) shl16(0,0)<1> 0xfffeffff:ud\n"
-        "(P_mis) mad (M1, 16) data_ud(0,0)<1> data_uw(2,0)<2;1,0> shl16(0,0)<0;1,0> data_uw(0,1)<2;1,0>\n"
-        "(P_mis) mad (M1, 16) data_ud(2,0)<1> data_uw(4,0)<2;1,0> shl16(0,0)<0;1,0> data_uw(2,1)<2;1,0>\n"
-        "(P_mis) mad (M1, 16) data_ud(4,0)<1> data_uw(6,0)<2;1,0> shl16(0,0)<0;1,0> data_uw(4,1)<2;1,0>\n"
-        "(P_mis) mad (M1, 16) data_ud(6,0)<1> tail_uw(0,0)<2;1,0> shl16(0,0)<0;1,0> data_uw(6,1)<2;1,0>\n"
+    #if 1
+        ".decl data_ud v_type=G type=ud num_elts=64 align=GRF alias=<%0, 0>\n"
+        ".decl data_uw v_type=G type=uw num_elts=128 align=GRF alias=<%0, 0>\n"
+        ".decl tail_uw v_type=G type=uw num_elts=32 align=GRF alias=<%1, 0>\n"
+        PREPARE_MAD_COMBINE()
+        PREPARE_MAD_SHL16()
+        "(P_mis) mad (M1, 16) data_ud(0,0)<1> data_uw(2,0)<2;1,0> " MAD_SHL16_ARG " data_uw(0,1)<2;1,0>\n"
+        "(P_mis) mad (M1, 16) data_ud(2,0)<1> data_uw(4,0)<2;1,0> " MAD_SHL16_ARG " data_uw(2,1)<2;1,0>\n"
+        "(P_mis) mad (M1, 16) data_ud(4,0)<1> data_uw(6,0)<2;1,0> " MAD_SHL16_ARG " data_uw(4,1)<2;1,0>\n"
+        "(P_mis) mad (M1, 16) data_ud(6,0)<1> tail_uw(0,0)<2;1,0> " MAD_SHL16_ARG " data_uw(6,1)<2;1,0>\n"
+    #else
+        ".decl data_hf v_type=G type=hf num_elts=128 align=GRF alias=<%0, 0>\n"
+        ".decl tail_hf v_type=G type=hf num_elts=32 align=GRF alias=<%1, 0>\n"
+        "(P_mis) mov (M1, 16) data_hf(0,0)<2> data_hf(0,1)<2;1,0>\n"
+        "(P_mis) mov (M1, 16) data_hf(0,1)<2> data_hf(2,0)<2;1,0>\n"
+        "(P_mis) mov (M1, 16) data_hf(2,0)<2> data_hf(2,1)<2;1,0>\n"
+        "(P_mis) mov (M1, 16) data_hf(2,1)<2> data_hf(4,0)<2;1,0>\n"
+        "(P_mis) mov (M1, 16) data_hf(4,0)<2> data_hf(4,1)<2;1,0>\n"
+        "(P_mis) mov (M1, 16) data_hf(4,1)<2> data_hf(6,0)<2;1,0>\n"
+        "(P_mis) mov (M1, 16) data_hf(6,0)<2> data_hf(6,1)<2;1,0>\n"
+        "(P_mis) mov (M1, 16) data_hf(6,1)<2> tail_hf(0,0)<2;1,0>\n"
+    #endif
         "}\n"
         : "+rw"(data4)
         : "rw"(tail), "rw"(ptrtail));
@@ -293,10 +343,75 @@ static inline uint2 u16_load_u32v2(const __global uint16_t * ptr) {
 #endif
 }
 
-static inline uint32_t u16_loadu_u32(const __global uint16_t * ptr) {
+static inline uint32_t u16_load_u32(const __global uint16_t * ptr) {
     return as_uint(vload4(0, ((const __global uint8_t *) ptr)));
 }
 
+static inline ushort2 u16_load_u16v2(const __global uint16_t * ptr) {
+    const uint32_t value = u16_load_u32(ptr);
+#if defined(INTEL_IP_VERSION)
+    ushort2 ret;
+    __asm__("{\n"
+        ".decl value_uw v_type=G type=uw num_elts=32 align=GRF alias=<%2, 0>\n"
+        "mov (M1, 16) %0(0,0)<1> value_uw(0,0)<2;1,0>\n"
+        "mov (M1, 16) %1(0,0)<1> value_uw(0,1)<2;1,0>\n"
+        "}\n"
+        : "=rw"(ret.x), "=rw"(ret.y)
+        : "rw"(value));
+    return ret;
+#else
+    return as_ushort2(value);
+#endif
+}
+
+static inline uint2 share_per_simd8(uint32_t value) {
+#if defined(INTEL_IP_VERSION)
+    uint2 shared;
+    // alias by byte offset: (1,0) depends on the GRF size
+    __asm__("{\n"
+            ".decl value_hi v_type=G type=ud num_elts=8 align=dword alias=<%2, 32>\n"
+            "mov (M1, 16) %0(0,0)<1> %2(0,0)<0;8,1>\n"
+            "mov (M1, 16) %1(0,0)<1> value_hi(0,0)<0;8,1>\n"
+            "}\n"
+            : "=rw"(shared.x), "=rw"(shared.y)
+            : "rw"(value));
+    return shared;
+#else
+    const uint32_t value_xor = sub_group_shuffle_xor(value, 8u);
+    const bool is_high_half = (get_sub_group_local_id() & 8u) != 0u;
+    return (uint2)(is_high_half ? value_xor : value,
+                   is_high_half ? value : value_xor);
+#endif
+}
+
+// SIMD16. Lanes {r, r+4, r+8, r+12} each give 2 uint; all 4 get the 8 uint in order.
+static inline uint8 share_per_simd4(uint2 value) {
+#if defined(INTEL_IP_VERSION)
+    uint8 shared;
+    __asm__("{\n"
+            ".decl x_hi v_type=G type=ud num_elts=8 align=dword alias=<%8, 32>\n"
+            ".decl y_hi v_type=G type=ud num_elts=8 align=dword alias=<%9, 32>\n"
+            "mov (M1, 16) %0(0,0)<1> %8(0,0)<0;4,1>\n"
+            "mov (M1, 16) %1(0,0)<1> %9(0,0)<0;4,1>\n"
+            "mov (M1, 16) %2(0,0)<1> %8(0,4)<0;4,1>\n"
+            "mov (M1, 16) %3(0,0)<1> %9(0,4)<0;4,1>\n"
+            "mov (M1, 16) %4(0,0)<1> x_hi(0,0)<0;4,1>\n"
+            "mov (M1, 16) %5(0,0)<1> y_hi(0,0)<0;4,1>\n"
+            "mov (M1, 16) %6(0,0)<1> x_hi(0,4)<0;4,1>\n"
+            "mov (M1, 16) %7(0,0)<1> y_hi(0,4)<0;4,1>\n"
+            "}\n"
+            : "=rw"(shared.s0), "=rw"(shared.s1), "=rw"(shared.s2), "=rw"(shared.s3),
+              "=rw"(shared.s4), "=rw"(shared.s5), "=rw"(shared.s6), "=rw"(shared.s7)
+            : "rw"(value.x), "rw"(value.y));
+    return shared;
+#else
+    const uint32_t row = (uint32_t)(get_sub_group_local_id()) & 3u;
+    return (uint8)(sub_group_shuffle(value.x, row), sub_group_shuffle(value.y, row),
+                   sub_group_shuffle(value.x, row + 4u), sub_group_shuffle(value.y, row + 4u),
+                   sub_group_shuffle(value.x, row + 8u), sub_group_shuffle(value.y, row + 8u),
+                   sub_group_shuffle(value.x, row + 12u), sub_group_shuffle(value.y, row + 12u));
+#endif
+}
 
 static inline uint32_t bitfieldExtract(uint32_t bits, uint32_t offset, uint32_t count) {
 #ifdef cl_khr_extended_bit_ops

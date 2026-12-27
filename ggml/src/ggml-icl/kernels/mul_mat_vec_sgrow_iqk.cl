@@ -142,11 +142,11 @@ static inline void sgrow_iter(const __global A_TYPE * weights,
 # else
     const uint32_t blocks_in_k = p.ncols / QUANT_K;
     const uint32_t ib_k = a_offset + (first_row + row) * blocks_in_k + first_col / QUANT_K;
-    const float a_blk_scale = iqk_block_scale(weights + ib_k);
+    float a_blk_scale;
 #   if defined(SG_A_SHAPE_16x4)
-    prepare_a_k16x4_iter(weights, lut, ib_k, qs_a, &a_scales);
+    prepare_a_k16x4_iter(weights, lut, ib_k, qs_a, &a_scales, &a_blk_scale);
 #   elif defined(SG_A_SHAPE_32x2)
-    prepare_a_k32x2_iter(weights, lut, ib_k, qs_a, &a_scales);
+    prepare_a_k32x2_iter(weights, lut, ib_k, qs_a, &a_scales, &a_blk_scale);
 #   endif
 # endif
 
@@ -307,11 +307,11 @@ static inline void sgrow_iter(const __global A_TYPE * weights, const __global B_
 # else
     const uint32_t blocks_in_k = p.ncols / QUANT_K;
     const uint32_t ib_k = a_offset + (first_row + row) * blocks_in_k + first_col / QUANT_K;
-    const float a_blk_scale = iqk_block_scale(weights + ib_k);
+    float a_blk_scale;
 #   if defined(SG_A_SHAPE_16x4)
-    prepare_a_k16x4_iter_shifted(weights, lut, ib_k, qs_a, &a_scales);
+    prepare_a_k16x4_iter_shifted(weights, lut, ib_k, qs_a, &a_scales, &a_blk_scale);
 #   elif defined(SG_A_SHAPE_32x2)
-    prepare_a_k32x2_iter_shifted(weights, lut, ib_k, qs_a, &a_scales);
+    prepare_a_k32x2_iter_shifted(weights, lut, ib_k, qs_a, &a_scales, &a_blk_scale);
 #   endif
 # endif
 # if defined(SG_A_SHAPE_16x4)
