@@ -384,8 +384,31 @@ static inline uint2 share_per_simd8(uint32_t value) {
 #endif
 }
 
+static inline void mix_share_per_simd8(uint32_t value, ushort2 * x, uint * y) {
+#if defined(INTEL_IP_VERSION)
+    ushort x0, x1;
+    uint y0;
+    __asm__("{\n"
+        ".decl value_lo_uw v_type=G type=uw num_elts=16 align=GRF alias=<%3, 0>\n"
+        ".decl value_ud v_type=G type=ud num_elts=16 align=GRF alias=<%3, 0>\n"
+        "mov (M1, 16) %0(0,0)<1> value_lo_uw(0,0)<0;8,2>\n"
+        "mov (M1, 16) %1(0,0)<1> value_lo_uw(0,1)<0;8,2>\n"
+        "mov (M1, 16) %2(0,0)<1> value_ud(0,8)<0;8,1>\n"
+        "}\n"
+        : "=rw"(x0), "=rw"(x1), "=rw"(y0)
+        : "rw"(value));
+    *x = (ushort2)(x0, x1);
+    *y = y0;
+#else
+    const uint2 shared = share_per_simd8(value);
+    *x = as_ushort2(shared.x);
+    *y = shared.y;
+#endif
+}
+
+
 // SIMD16. Lanes {r, r+4, r+8, r+12} each give 2 uint; all 4 get the 8 uint in order.
-static inline uint8 share_per_simd4(uint2 value) {
+static inline __attribute__((overloadable)) uint8 share_per_simd4(uint2 value) {
 #if defined(INTEL_IP_VERSION)
     uint8 shared;
     __asm__("{\n"
@@ -412,6 +435,100 @@ static inline uint8 share_per_simd4(uint2 value) {
                    sub_group_shuffle(value.x, row + 12u), sub_group_shuffle(value.y, row + 12u));
 #endif
 }
+
+
+// SIMD16. Lanes {r, r+4, r+8, r+12} each give 1 uint; all 4 get the 4 uint in order.
+static inline __attribute__((overloadable)) uint4 share_per_simd4(uint value) {
+#if defined(INTEL_IP_VERSION)
+    uint4 shared;
+    __asm__("{\n"
+            ".decl value_ud v_type=G type=ud num_elts=16 align=GRF alias=<%4, 0>\n"
+            "mov (M1, 16) %0(0,0)<1> value_ud(0,0)<0;4,1>\n"
+            "mov (M1, 16) %1(0,0)<1> value_ud(0,4)<0;4,1>\n"
+            "mov (M1, 16) %2(0,0)<1> value_ud(0,8)<0;4,1>\n"
+            "mov (M1, 16) %3(0,0)<1> value_ud(0,12)<0;4,1>\n"
+            "}\n"
+            : "=rw"(shared.x), "=rw"(shared.y), "=rw"(shared.z), "=rw"(shared.w)
+            : "rw"(value));
+    return shared;
+#else
+    const uint32_t row = (uint32_t)(get_sub_group_local_id()) & 3u;
+    return (uint4)(sub_group_shuffle(value, row), sub_group_shuffle(value, row + 4u),
+                   sub_group_shuffle(value, row + 8u), sub_group_shuffle(value, row + 12u));
+#endif
+}
+
+static inline void mix_share_w3d4_per_simd4(uint32_t value, ushort3 * xy, uint2 * zw) {
+#if defined(INTEL_IP_VERSION)
+    ushort x1, y0, y1;
+    uint z, w;
+    __asm__("{\n"
+        ".decl value_lo_uw v_type=G type=uw num_elts=16 align=GRF alias=<%5, 0>\n"
+        ".decl value_ud v_type=G type=ud num_elts=16 align=GRF alias=<%5, 0>\n"
+        "mov (M1, 16) %0(0,0)<1> value_lo_uw(0,1)<0;4,2>\n"
+        "mov (M1, 16) %1(0,0)<1> value_lo_uw(0,8)<0;4,2>\n"
+        "mov (M1, 16) %2(0,0)<1> value_lo_uw(0,9)<0;4,2>\n"
+        "mov (M1, 16) %3(0,0)<1> value_ud(0,8)<0;4,1>\n"
+        "mov (M1, 16) %4(0,0)<1> value_ud(0,12)<0;4,1>\n"
+        "}\n"
+        : "=rw"(x1), "=rw"(y0), "=rw"(y1), "=rw"(z), "=rw"(w)
+        : "rw"(value));
+    *xy = (ushort3)(x1, y0, y1);
+    *zw = (uint2)(z, w);
+#else
+    const uint4 shared = share_per_simd4(value);
+    *xy = ushort3(as_ushort2(shared.x).y, as_ushort2(shared.y));
+    *zw = shared.zw;
+#endif
+}
+
+static inline ushort3 u16_shareload_per_simd8_u16v3(const __global uint16_t * ptr) {
+    const bool is_high_half = (get_sub_group_local_id() & 8u) != 0u;
+    const uint32_t value = u16_load_u32(ptr + (is_high_half ? 1 : 0));
+#if defined(INTEL_IP_VERSION)
+    ushort3 ret;
+    __asm__("{\n"
+        ".decl value_lo_uw v_type=G type=uw num_elts=16 align=GRF alias=<%3, 0>\n"
+        ".decl value_hi_uw v_type=G type=uw num_elts=16 align=dword alias=<%3, 32>\n"
+        "mov (M1, 16) %0(0,0)<1> value_lo_uw(0,0)<0;8,2>\n"
+        "mov (M1, 16) %1(0,0)<1> value_lo_uw(0,1)<0;8,2>\n"
+        "mov (M1, 16) %2(0,0)<1> value_hi_uw(0,1)<0;8,2>\n"
+        "}\n"
+        : "=rw"(ret.x), "=rw"(ret.y), "=rw"(ret.z)
+        : "rw"(value));
+    return ret;
+#else
+    const uint32_t lane = (uint32_t)(get_sub_group_local_id()) & 7u;
+    const ushort2 a = as_ushort2(sub_group_shuffle(value, lane));
+    const ushort2 b = as_ushort2(sub_group_shuffle(value, lane + 8u));
+    return (ushort3)(a.x, a.y, b.y);
+#endif
+}
+
+static inline ushort4 u16_shareload_per_simd8_u16v4(const __global uint16_t * ptr) {
+    const bool is_high_half = (get_sub_group_local_id() & 8u) != 0u;
+    const uint32_t value = u16_load_u32(ptr + (is_high_half ? 2 : 0));
+#if defined(INTEL_IP_VERSION)
+    ushort4 ret;
+    __asm__("{\n"
+        ".decl value_lo_uw v_type=G type=uw num_elts=16 align=GRF alias=<%4, 0>\n"
+        ".decl value_hi_uw v_type=G type=uw num_elts=16 align=dword alias=<%4, 32>\n"
+        "mov (M1, 16) %0(0,0)<1> value_lo_uw(0,0)<0;8,2>\n"
+        "mov (M1, 16) %1(0,0)<1> value_lo_uw(0,1)<0;8,2>\n"
+        "mov (M1, 16) %2(0,0)<1> value_hi_uw(0,0)<0;8,2>\n"
+        "mov (M1, 16) %3(0,0)<1> value_hi_uw(0,1)<0;8,2>\n"
+        "}\n"
+        : "=rw"(ret.x), "=rw"(ret.y), "=rw"(ret.z), "=rw"(ret.w)
+        : "rw"(value));
+    return ret;
+#else
+    const uint32_t lane = (uint32_t)(get_sub_group_local_id()) & 7u;
+    const ushort2 a = as_ushort2(sub_group_shuffle(value, lane));
+    const ushort2 b = as_ushort2(sub_group_shuffle(value, lane + 8u));
+    return (ushort4)(a, b);
+#endif
+}
+
 
 static inline uint32_t bitfieldExtract(uint32_t bits, uint32_t offset, uint32_t count) {
 #ifdef cl_khr_extended_bit_ops
