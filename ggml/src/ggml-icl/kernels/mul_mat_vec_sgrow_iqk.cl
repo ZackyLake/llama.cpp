@@ -49,6 +49,7 @@ typedef FLOAT_TYPE sgrow_scratch[NUM_ROWS][NUM_K_COOP][NUM_COLS];
 #   error MMID_ACT_SHARE must be a positive multiple of 256
 # endif
 #define SGROW_ACT_BLOCKS (MMID_ACT_SHARE / QUANT_K)
+#define SGROW_ACT_STAGE_ITERS ((SGROW_ACT_BLOCKS + SGROW_MMID_SUBGROUPS - 1) / SGROW_MMID_SUBGROUPS)
 
 // one QUANT_K slice of the activation, lane-ordered for sgrow_iter
 typedef struct {
@@ -118,7 +119,7 @@ static inline float q8_1_widen_half2(float raw) {
 
 static inline void sgrow_iter(const __global A_TYPE * weights,
 # ifdef MMID_ACT_SHARE
-                              const __local sgrow_act_block * activations,
+                              const __local sgrow_act_block * activations, const bool sync_on_act,
 # else
                               const __global B_TYPEV4 * activations,
 # endif
@@ -162,6 +163,11 @@ static inline void sgrow_iter(const __global A_TYPE * weights,
     int32_t scaled_q_sums[NUM_COLS][2];
 # endif
 
+# ifdef MMID_ACT_SHARE
+    if (sync_on_act) {
+        intel_work_group_barrier_wait(CLK_LOCAL_MEM_FENCE);
+    }
+# endif
     OPENCL_UNROLL for (uint32_t col = 0; col < NUM_COLS; ++col) {
 # ifdef MMID_ACT_SHARE
         const int4 qs_b = activations->qs[laneid];
@@ -606,17 +612,28 @@ static inline void compute_outputs(const __global A_TYPE * weights, const __glob
 # endif
     for (uint32_t chunk_col = 0; chunk_col < params.ncols; chunk_col += MMID_ACT_SHARE) {
         // each subgroup stages whole QUANT_K slices, strided by the subgroup count
-        OPENCL_UNROLL for (uint32_t slice = get_local_id(1); slice < SGROW_ACT_BLOCKS; slice += SGROW_MMID_SUBGROUPS) {
-            // out-of-range slices are clamped to the last one and never consumed
-            const uint32_t slice_col = min(chunk_col + slice * QUANT_K, params.ncols - QUANT_K);
-            const __global B_TYPEV4 * src = activations + slice_col / QUANT_K_Q8_1_X4 + (stage_subid >> 1u);
-            act_share[slice].qs[stage_lane] = src->qs[stage_qs_idx];
-            act_share[slice].ds[stage_lane] = (float)(src->ds[stage_ds_idx].x);
+        const uint16_t stage_subgroup = (uint16_t)(get_local_id(1));
+        if (stage_subgroup < SGROW_ACT_BLOCKS) {
+            OPENCL_UNROLL for (uint16_t iter = 0; iter < SGROW_ACT_STAGE_ITERS; ++iter) {
+                const uint32_t candidate = stage_subgroup + iter * SGROW_MMID_SUBGROUPS;
+                const uint32_t slice = candidate < SGROW_ACT_BLOCKS ? candidate : stage_subgroup;
+                const uint32_t slice_col = min(chunk_col + slice * QUANT_K, params.ncols - QUANT_K);
+                const __global B_TYPEV4 * src = activations + slice_col / QUANT_K_Q8_1_X4 + (stage_subid >> 1u);
+                act_share[slice].qs[stage_lane] = src->qs[stage_qs_idx];
+                act_share[slice].ds[stage_lane] = (float)(src->ds[stage_ds_idx].x);
+            }
         }
-        barrier(CLK_LOCAL_MEM_FENCE);
         const uint32_t num_slices = min((uint32_t)SGROW_ACT_BLOCKS, (params.ncols - chunk_col + QUANT_K - 1u) / QUANT_K);
-        for (uint32_t slice = 0; slice < num_slices; ++slice) {
-            sgrow_iter(weights, act_share + slice, params, lut, temp, first_row, chunk_col + slice * QUANT_K, a_offset);
+        if (num_slices == SGROW_ACT_BLOCKS) {
+            intel_work_group_barrier_arrive(CLK_LOCAL_MEM_FENCE);
+            OPENCL_UNROLL for (uint32_t slice = 0; slice < SGROW_ACT_BLOCKS; ++slice) {
+                sgrow_iter(weights, act_share + slice, slice == 0, params, lut, temp, first_row, chunk_col + slice * QUANT_K, a_offset);
+            }
+        } else {
+            barrier(CLK_LOCAL_MEM_FENCE);
+            for (uint32_t slice = 0; slice < num_slices; ++slice) {
+                sgrow_iter(weights, act_share + slice, false, params, lut, temp, first_row, chunk_col + slice * QUANT_K, a_offset);
+            }
         }
         if (chunk_col + MMID_ACT_SHARE < params.ncols) {
             barrier(CLK_LOCAL_MEM_FENCE);
