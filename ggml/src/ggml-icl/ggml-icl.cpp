@@ -11,6 +11,9 @@
 #include <CL/cl.h>
 #include <CL/cl_ext.h>
 #endif
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -118,7 +121,7 @@ public:
     ggml_icl_svm_buffer(cl_context context, cl_command_queue cleanup_queue, cl_svm_mem_flags flags, size_t size) :
         ggml_icl_buffer(size), context(context), cleanup_queue(cleanup_queue),
         fine((flags & CL_MEM_SVM_FINE_GRAIN_BUFFER) != 0) {
-        host_ptr = clSVMAlloc(context, flags, size, TENSOR_ALIGNMENT);
+        host_ptr = clSVMAlloc(context, flags, size, 0);
         if (!host_ptr) {
             throw std::bad_alloc();
         }
@@ -165,74 +168,30 @@ private:
     bool mapped = false;
 };
 
-class aligned_host_buffer final {
+static void * portable_aligned_malloc(size_t align, size_t size) {
+#ifdef _WIN32
+    return _aligned_malloc(size, align);
+#else
+    void * ptr = nullptr;
+    if (posix_memalign(&ptr, align, size) != 0) {
+        return nullptr;
+    }
+    return ptr;
+#endif
+}
+
+static void portable_aligned_free(void * ptr) {
+#ifdef _WIN32
+    _aligned_free(ptr);
+#else
+    std::free(ptr);
+#endif
+}
+
+class ggml_icl_mem_buffer : public ggml_icl_buffer {
 public:
-    aligned_host_buffer(size_t size, size_t alignment) :
-        size(size), alignment(alignment),
-        allocation_size(pad_size_to_align(this->size, this->alignment)) {
-        allocation = ggml_aligned_malloc(allocation_size);
-        if (!allocation) {
-            throw std::bad_alloc();
-        }
-        const uintptr_t address = reinterpret_cast<uintptr_t>(allocation);
-        const size_t padding = (this->alignment - address % this->alignment) % this->alignment;
-        data = reinterpret_cast<void *>(address + padding);
-    }
-
-    ~aligned_host_buffer() {
-        ggml_aligned_free(allocation, allocation_size);
-    }
-
-    const size_t size;
-
-    void * get() const {
-        return data;
-    }
-
-private:
-    static size_t pad_size_to_align(size_t size, size_t alignment) {
-        if (alignment == 0 || size > std::numeric_limits<size_t>::max() - (alignment - 1)) {
-            throw std::bad_alloc();
-        }
-        return size + alignment - 1;
-    }
-
-    const size_t alignment;
-    const size_t allocation_size;
-    void * allocation = nullptr;
-    void * data = nullptr;
-};
-
-class ggml_icl_mem_buffer final : public ggml_icl_buffer {
-public:
-    ggml_icl_mem_buffer(cl_context context, cl_command_queue cleanup_queue, size_t size, bool visible, void * host,
-                        size_t host_alignment) :
-        ggml_icl_buffer(size), allocated_size(round_to_4k(size)), backing(std::nullopt),
-        cleanup_queue(cleanup_queue), cpu_ptr(visible ? host : nullptr) {
-        if (visible) {
-            backing.emplace(allocated_size, std::max<size_t>(4096, host_alignment));
-        }
-        cl_mem_flags flags = CL_MEM_READ_WRITE;
-        if (backing) {
-            flags |= CL_MEM_USE_HOST_PTR;
-        }
-        cl_int status = CL_SUCCESS;
-        cl_mem object = clCreateBuffer(context, flags, allocated_size, backing ? backing->get() : nullptr, &status);
-        if (status != CL_SUCCESS || !object) {
-            ggml_icl_check(status, "clCreateBuffer");
-            throw std::runtime_error("clCreateBuffer returned null");
-        }
-        memory.reset(object);
-        host_ptr = backing ? backing->get() : nullptr;
-    }
-
     ~ggml_icl_mem_buffer() override {
-        if (mapped_ptr) {
-            const cl_int status = clEnqueueUnmapMemObject(cleanup_queue, memory.get(), mapped_ptr, 0, nullptr, nullptr);
-            if (status != CL_SUCCESS || clFinish(cleanup_queue) != CL_SUCCESS) {
-                GGML_LOG_ERROR("ICL: failed to unmap OpenCL buffer before release\n");
-            }
-        }
+        release();
     }
 
     cl_ulong bind(cl_kernel kernel, cl_uint index, size_t offset) const override {
@@ -253,7 +212,10 @@ public:
     }
 
     void pass_to_cpu(cl_command_queue queue, size_t begin, size_t end) override {
-        void * destination = cpu_ptr ? cpu_ptr : host_ptr;
+        void * destination = cpu_ptr;
+        if (!destination && !parent_memory) {
+            destination = host_ptr;
+        }
         if (!destination) {
             return;
         }
@@ -272,7 +234,10 @@ public:
         return ggml_icl_check_event(status, output, "clEnqueueWriteBuffer");
     }
 
-private:
+protected:
+    ggml_icl_mem_buffer(size_t size, cl_command_queue cleanup_queue, size_t mapped_size, bool readonly, void * cpu_ptr) :
+        ggml_icl_buffer(size), cleanup_queue(cleanup_queue), mapped_size(mapped_size), readonly(readonly), cpu_ptr(cpu_ptr) {}
+
     static size_t round_to_4k(size_t size) {
         constexpr size_t page_size = 4096;
         const size_t requested = std::max<size_t>(size, 1);
@@ -282,24 +247,136 @@ private:
         return (requested + page_size - 1) & ~(page_size - 1);
     }
 
+    void release() {
+        if (mapped_ptr) {
+            const cl_int status = clEnqueueUnmapMemObject(cleanup_queue, memory.get(), mapped_ptr, 0, nullptr, nullptr);
+            if (status != CL_SUCCESS || clFinish(cleanup_queue) != CL_SUCCESS) {
+                GGML_LOG_ERROR("ICL: failed to unmap OpenCL buffer before release\n");
+            }
+            mapped_ptr = nullptr;
+        }
+        memory.reset();
+        parent_memory.reset();
+    }
+
     void map(cl_command_queue queue) {
         if (!mapped_ptr) {
-            GGML_ASSERT(backing.has_value());
             cl_int status = CL_SUCCESS;
             void * ptr = clEnqueueMapBuffer(queue, memory.get(), CL_TRUE, CL_MAP_READ | CL_MAP_WRITE,
-                0, allocated_size, 0, nullptr, nullptr, &status);
+                0, mapped_size, 0, nullptr, nullptr, &status);
             ggml_icl_check(status, "clEnqueueMapBuffer");
-            GGML_ASSERT(ptr == backing->get());
             mapped_ptr = ptr;
         }
     }
 
-    const size_t allocated_size;
-    std::optional<aligned_host_buffer> backing;
     cl_command_queue cleanup_queue;
+    const size_t mapped_size;
+    const bool readonly;
+    ocl_mem parent_memory { nullptr, clReleaseMemObject };
     ocl_mem memory { nullptr, clReleaseMemObject };
     void * cpu_ptr;
     void * mapped_ptr = nullptr;
+};
+
+class hostptr_cl_mem_buffer final : public ggml_icl_mem_buffer {
+public:
+    hostptr_cl_mem_buffer(cl_context context, cl_command_queue cleanup_queue, size_t size, void * host, bool readonly) :
+        ggml_icl_mem_buffer(size, cleanup_queue, size, readonly, host) {
+        if (!host || size == 0) {
+            throw std::invalid_argument("hostptr_cl_mem_buffer requires a non-empty host pointer");
+        }
+
+        constexpr uintptr_t page_size = 4096;
+        const uintptr_t address = reinterpret_cast<uintptr_t>(host);
+        const uintptr_t parent_address = address & ~(page_size - 1);
+        const size_t offset = static_cast<size_t>(address - parent_address);
+        if (size > std::numeric_limits<size_t>::max() - offset) {
+            throw std::bad_alloc();
+        }
+        const size_t parent_size = round_to_4k(offset + size);
+
+        cl_int status = CL_SUCCESS;
+        const cl_mem_flags flags = (readonly ? CL_MEM_READ_ONLY : CL_MEM_READ_WRITE) | CL_MEM_USE_HOST_PTR;
+        ocl_mem parent {
+            clCreateBuffer(context, flags, parent_size,
+                    reinterpret_cast<void *>(parent_address), &status), clReleaseMemObject,
+        };
+        if (status != CL_SUCCESS || !parent) {
+            ggml_icl_check(status, "clCreateBuffer(host pointer)");
+            throw std::runtime_error("clCreateBuffer(host pointer) returned null");
+        }
+
+        const cl_buffer_region region = { offset, size };
+        ocl_mem subbuffer {
+            clCreateSubBuffer(parent.get(), 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status), clReleaseMemObject,
+        };
+        if (status != CL_SUCCESS || !subbuffer) {
+            ggml_icl_check(status, "clCreateSubBuffer");
+            throw std::runtime_error("clCreateSubBuffer returned null");
+        }
+
+        memory = std::move(subbuffer);
+        parent_memory = std::move(parent);
+        host_ptr = host;
+    }
+};
+
+class private_icl_mem_buffer final : public ggml_icl_mem_buffer {
+public:
+    private_icl_mem_buffer(cl_context context, cl_command_queue cleanup_queue, size_t size) :
+        ggml_icl_mem_buffer(size, cleanup_queue, size, false, nullptr) {
+        cl_int status = CL_SUCCESS;
+        ocl_mem object {
+            clCreateBuffer(context, CL_MEM_READ_WRITE, size, nullptr, &status), clReleaseMemObject,
+        };
+        if (status != CL_SUCCESS || !object) {
+            ggml_icl_check(status, "clCreateBuffer");
+            throw std::runtime_error("clCreateBuffer returned null");
+        }
+        memory = std::move(object);
+    }
+
+    ocl_event acquire_from_cpu(cl_command_queue) override {
+        return { nullptr, clReleaseEvent };
+    }
+
+    void pass_to_cpu(cl_command_queue, size_t, size_t) override {
+        GGML_ASSERT(false);
+    }
+};
+
+class pinned_cl_mem_buffer final : public ggml_icl_mem_buffer {
+public:
+    pinned_cl_mem_buffer(cl_context context, cl_command_queue cleanup_queue, size_t size, bool visible, void * host,
+                         size_t host_alignment) :
+        ggml_icl_mem_buffer(size, cleanup_queue, round_to_4k(size), false, visible ? host : nullptr),
+        backing(nullptr, portable_aligned_free) {
+        if (visible) {
+            backing.reset(portable_aligned_malloc(std::max<size_t>(4096, host_alignment), mapped_size));
+            if (!backing) {
+                throw std::bad_alloc();
+            }
+        }
+        cl_mem_flags flags = CL_MEM_READ_WRITE;
+        if (backing) {
+            flags |= CL_MEM_USE_HOST_PTR;
+        }
+        cl_int status = CL_SUCCESS;
+        cl_mem object = clCreateBuffer(context, flags, mapped_size, backing.get(), &status);
+        if (status != CL_SUCCESS || !object) {
+            ggml_icl_check(status, "clCreateBuffer");
+            throw std::runtime_error("clCreateBuffer returned null");
+        }
+        memory.reset(object);
+        host_ptr = backing.get();
+    }
+
+    ~pinned_cl_mem_buffer() override {
+        release();
+    }
+
+private:
+    std::unique_ptr<void, decltype(&portable_aligned_free)> backing;
 };
 
 struct ggml_icl_buffer_allocation {
@@ -309,9 +386,16 @@ struct ggml_icl_buffer_allocation {
 
 struct ggml_icl_graph_memory;
 struct ggml_icl_device_instance;
+struct ggml_icl_quantize_task;
 
 struct ggml_icl_task {
-    enum class ggml_icl_task_type {
+    struct quantize_request {
+        const ggml_tensor * tensor;
+        ggml_type type;
+        bool required;
+    };
+
+    enum class task_type {
         Quantize,
         MulMat,
         Binary,
@@ -322,21 +406,24 @@ struct ggml_icl_task {
     };
 
     virtual ~ggml_icl_task() = default;
-    virtual std::optional<int> configure(ggml_icl_device_instance & device) = 0;
+    virtual std::optional<int> configure(ggml_icl_device_instance &) { return std::nullopt; }
+    virtual std::vector<quantize_request> query_inputs_quantize() const { return {}; }
+    virtual void compile_kernel(ggml_icl_device_instance & device) = 0;
     virtual void prepare(ggml_icl_graph_memory & memory) = 0;
     virtual void submit(ggml_icl_graph_memory & memory) = 0;
+    virtual bool try_fuse_output_quantize(std::unique_ptr<ggml_icl_quantize_task> &, ggml_type) { return false; }
 
     const char * const name;
     const ggml_tensor * output;
-    const ggml_icl_task_type type;
+    const task_type type;
     std::multimap<std::string_view, const ggml_icl_task *> dependencies;
     ocl_event first_evt { nullptr, clReleaseEvent };
     ocl_event evt { nullptr, clReleaseEvent };
 
 protected:
-    ggml_icl_task(const char * name, const ggml_tensor * output, ggml_icl_task_type type) :
+    ggml_icl_task(const char * name, const ggml_tensor * output, task_type type) :
         name(name), output(output), type(type) {}
-    explicit ggml_icl_task(const ggml_tensor * output, ggml_icl_task_type type) :
+    explicit ggml_icl_task(const ggml_tensor * output, task_type type) :
         ggml_icl_task(ggml_op_name(output->op), output, type) {}
 };
 
@@ -367,30 +454,66 @@ static std::string ggml_icl_build_log(cl_program program, cl_device_id device) {
     return log;
 }
 
+struct ggml_icl_instance;
+
 struct ggml_icl_platform_context {
-    ggml_icl_platform_context(cl_platform_id plat, ocl_context ctx) : platform(plat), context(std::move(ctx)) {}
+    ggml_icl_platform_context(cl_platform_id plat, ocl_context ctx, bool has_priority_hints,
+            ggml_icl_instance & instance) :
+        platform(plat), context(std::move(ctx)), priority_hints(has_priority_hints),
+        instance(instance) {}
 
     cl_platform_id platform;
     ocl_context context;
+    bool priority_hints;
+    ggml_icl_instance & instance;
 
-    ggml_icl_buffer_allocation make_buffer(cl_command_queue cleanup_queue, cl_svm_mem_flags svm_flags,
-            size_t size, bool visible, void * host, bool system, size_t host_alignment) const {
-        if (host && system) {
-            return { std::make_unique<ggml_icl_system_buffer>(host, size), { nullptr, clReleaseEvent } };
+    void record_allocation(std::string_view type) const;
+
+    std::unique_ptr<ggml_icl_buffer> make_zerocopy_buffer(cl_command_queue cleanup_queue, size_t size,
+            void * host, bool system_svm, bool readonly) const {
+        GGML_ASSERT(host);
+        if (system_svm) {
+            record_allocation("system");
+            return std::make_unique<ggml_icl_system_buffer>(host, size);
         }
-        if (!host && svm_flags) {
-            try {
-                return { std::make_unique<ggml_icl_svm_buffer>(context.get(), cleanup_queue, svm_flags, size),
-                         { nullptr, clReleaseEvent } };
-            } catch (const std::bad_alloc &) {
-                if (visible) {
-                    GGML_LOG_WARN("ICL: SVM allocation failed, falling back to a host-backed OpenCL buffer\n");
-                }
+
+        auto buffer = std::make_unique<hostptr_cl_mem_buffer>(context.get(), cleanup_queue, size, host, readonly);
+        record_allocation("hostptr");
+        return buffer;
+    }
+
+    ggml_icl_buffer_allocation make_buffer_with_host(cl_command_queue cleanup_queue, size_t size,
+            void * host, bool system_svm, size_t host_alignment) const {
+        try {
+            auto buffer = make_zerocopy_buffer(cleanup_queue, size, host, system_svm, false);
+            return { std::move(buffer), { nullptr, clReleaseEvent } };
+        } catch (const std::exception & error) {
+            if (system_svm) {
+                throw;
             }
+            GGML_LOG_WARN("ICL: host pointer buffer creation failed, falling back to pinned memory: %s\n", error.what());
         }
-        auto buffer = std::make_unique<ggml_icl_mem_buffer>(context.get(), cleanup_queue, size, visible, host, host_alignment);
+
+        auto buffer = std::make_unique<pinned_cl_mem_buffer>(context.get(), cleanup_queue, size, true, host, host_alignment);
+        record_allocation("pinned");
         auto ready = buffer->initialize_from_host(cleanup_queue, host);
         return { std::move(buffer), std::move(ready) };
+    }
+
+    ggml_icl_buffer_allocation make_buffer_without_host(cl_command_queue cleanup_queue, cl_svm_mem_flags svm_flags,
+            size_t size, size_t host_alignment) const {
+        if (svm_flags) {
+            try {
+                auto buffer = std::make_unique<ggml_icl_svm_buffer>(context.get(), cleanup_queue, svm_flags, size);
+                record_allocation("svm");
+                return { std::move(buffer), { nullptr, clReleaseEvent } };
+            } catch (const std::bad_alloc &) {
+                GGML_LOG_WARN("ICL: SVM allocation failed, falling back to a host-backed OpenCL buffer\n");
+            }
+        }
+        auto buffer = std::make_unique<pinned_cl_mem_buffer>(context.get(), cleanup_queue, size, true, nullptr, host_alignment);
+        record_allocation("pinned");
+        return { std::move(buffer), { nullptr, clReleaseEvent } };
     }
 };
 
@@ -430,9 +553,11 @@ struct ggml_icl_device_instance {
     bool linker_available = false;
     bool endian_little = false;
     bool svm_fine_grain_system = false;
+    bool enable_zerocopy_host_buffer = false;
     bool integer_dot_product_4x8 = false;
     bool subgroup_size_16 = false;
     bool subgroup_independent_forward_progress = false;
+    bool intel_split_work_group_barrier = false;
 
     size_t get_max_sg_count(size_t sg_size, size_t shared_slm = 0, size_t sg_slm = 0) const {
         GGML_ASSERT(sg_size > 0);
@@ -614,6 +739,8 @@ struct ggml_icl_instance {
         return val;
     }();
     std::map<std::string_view, ggml_icl_task_dispatch_stats> task_dispatches;
+    std::map<std::string_view, size_t> memory_allocations;
+    std::mutex memory_allocations_mutex;
     size_t compute_calls = 0;
 
     void profile_dispatches() {
@@ -629,10 +756,28 @@ struct ggml_icl_instance {
             }
         }
         GGML_LOG_INFO("%s\n", line.c_str());
+        std::string allocation_line = "ICL memory allocations:";
+        bool has_allocations = false;
+        {
+            std::lock_guard<std::mutex> lock(memory_allocations_mutex);
+            for (const auto & [type, count] : memory_allocations) {
+                allocation_line += " " + std::string(type) + "[" + std::to_string(count) + "]";
+                has_allocations = true;
+            }
+            memory_allocations.clear();
+        }
+        if (has_allocations) {
+            GGML_LOG_INFO("%s\n", allocation_line.c_str());
+        }
         compute_calls = 0;
         task_dispatches.clear();
     }
 };
+
+void ggml_icl_platform_context::record_allocation(std::string_view type) const {
+    std::lock_guard<std::mutex> lock(instance.memory_allocations_mutex);
+    ++instance.memory_allocations[type];
+}
 
 struct ggml_icl_device_context {
     ggml_icl_device_context(ggml_icl_instance & inst, ggml_icl_device_instance & dev, ocl_queue q) :
@@ -642,6 +787,11 @@ struct ggml_icl_device_context {
     ggml_icl_device_instance * device;
     ocl_queue queue;
     std::mutex ownership_mutex;
+};
+
+struct ggml_icl_event {
+    cl_context context = nullptr;
+    ocl_event event { nullptr, clReleaseEvent };
 };
 
 static const char * ggml_icl_input_options(ggml_type type) {
@@ -989,20 +1139,18 @@ struct ggml_icl_quantize_task final : ggml_icl_task {
     ocl_kernel kernel { nullptr, clReleaseKernel };
 
     explicit ggml_icl_quantize_task(const ggml_tensor * input) :
-        ggml_icl_task("quantize_q8_1_x4", nullptr, ggml_icl_task::ggml_icl_task_type::Quantize), input(input) {}
+        ggml_icl_task("quantize_q8_1_x4", nullptr, ggml_icl_task::task_type::Quantize), input(input) {}
 
-    std::optional<int> configure(ggml_icl_device_instance & device) override {
+    void compile_kernel(ggml_icl_device_instance & device) override {
         kernel = device.get_kernel("quantize_q8_1_x4.cl", "quantize_q8_1_x4", ggml_icl_input_options(input->type));
-        return std::nullopt;
     }
 
     void allocate_packed(ggml_icl_graph_memory & memory) {
         const size_t blocks_per_row = input->ne[0] / ggml_icl_q8_1_x4_values;
         const size_t rows = ggml_nrows(input);
         auto & ctx = memory.ctx;
-        auto allocation = ctx.device->platform->make_buffer(ctx.queue.get(), ctx.device->svm_alloc_flags,
-            rows * blocks_per_row * sizeof(block_q8_1_x4), false, nullptr, false, ctx.device->host_ptr_alignment);
-        packed = std::move(allocation.buffer);
+        packed = std::make_unique<private_icl_mem_buffer>(ctx.device->context(), ctx.queue.get(),
+            rows * blocks_per_row * sizeof(block_q8_1_x4));
     }
 
     void prepare(ggml_icl_graph_memory & memory) override {
@@ -1041,6 +1189,7 @@ struct sgrow_kernel {
     size_t mmid_exp_batch = 1;
     size_t k_coop = 1;
     size_t num_subgroups = 1; // per k_coop, along dim 1
+    size_t act_share = 0;
     std::string kernel_file;
     bool noasm = false;
     bool default_ver = true;
@@ -1087,34 +1236,14 @@ struct sgrow_kernel {
         default_ver = !ver;
     }
 
-    std::string options(ggml_type weights_type, const ggml_icl_device_instance & device) const {
-        std::string result = "-D NUM_K_COOP=" + std::to_string(k_coop) +
-                             " -D NUM_COLS=" + std::to_string(cols_per_group) + " -D " +
-                             ggml_icl_matmul_define(weights_type);
-        if (mode != Mode::Mm) {
-            result += " -D MMID_EXP_BATCH=" + std::to_string(mmid_exp_batch);
-            result += " -D MUL_MAT_ID=1";
-        }
-        if (mode == Mode::MmidDual) {
-            result += " -D MUL_MAT_ID_DUAL=1";
-        }
-        if (noasm) {
-            result += " -D SGROW_NOASM=1";
-        }
-        static const bool extra_u32v4 = [] {
-            const char * value = std::getenv("sgrowextra");
-            return value && (std::string_view(value) == "true" || std::string_view(value) == "1");
-        }();
-        if (extra_u32v4) {
-            result += " -D EXTRA_U32V4=1";
-        }
-
-        size_t act_share = 0;
+    void configure(const ggml_icl_device_instance & device) {
+        act_share = 0;
         static const bool act_share_enabled = [] {
             const char * value = std::getenv("sgrowactshare");
             return !(value && (std::string_view(value) == "false" || std::string_view(value) == "0"));
         }();
-        if (act_share_enabled && mode != Mode::Mm && default_ver && device.ip_version && ne11 == 1 && k_coop == 1 && mmid_exp_batch > 1) {
+        const bool act_shared_device_support = device.ip_version.has_value() && device.intel_split_work_group_barrier;
+        if (act_share_enabled && mode != Mode::Mm && default_ver && act_shared_device_support && ne11 == 1 && k_coop == 1 && mmid_exp_batch > 1) {
             static constexpr size_t act_slice_values = 256;
             static constexpr size_t act_slice_bytes = sgsize * (sizeof(cl_int4) + sizeof(cl_float));
             const auto fits = [slm_size = device.local_mem_size](size_t values) {
@@ -1129,6 +1258,23 @@ struct sgrow_kernel {
                 }
             }
         }
+    }
+
+    std::string options(ggml_type weights_type) const {
+        std::string result = "-D NUM_K_COOP=" + std::to_string(k_coop) +
+                             " -D NUM_COLS=" + std::to_string(cols_per_group) + " -D " +
+                             ggml_icl_matmul_define(weights_type);
+        if (mode != Mode::Mm) {
+            result += " -D MMID_EXP_BATCH=" + std::to_string(mmid_exp_batch);
+            result += " -D MUL_MAT_ID=1";
+        }
+        if (mode == Mode::MmidDual) {
+            result += " -D MUL_MAT_ID_DUAL=1";
+        }
+        if (noasm) {
+            result += " -D SGROW_NOASM=1";
+        }
+
         if (act_share != 0) {
             result += " -D MMID_ACT_SHARE=" + std::to_string(act_share);
         }
@@ -1170,11 +1316,10 @@ struct ggml_icl_binary_task final : ggml_icl_task {
     ocl_kernel kernel { nullptr, clReleaseKernel };
 
     explicit ggml_icl_binary_task(const ggml_tensor * output) :
-        ggml_icl_task(output, ggml_icl_task::ggml_icl_task_type::Binary) {}
+        ggml_icl_task(output, ggml_icl_task::task_type::Binary) {}
 
-    std::optional<int> configure(ggml_icl_device_instance & device) override {
+    void compile_kernel(ggml_icl_device_instance & device) override {
         kernel = device.get_kernel("elementwise.cl", "icl_binary", ggml_icl_input_options(output->type));
-        return std::nullopt;
     }
 
     void prepare(ggml_icl_graph_memory & memory) override {
@@ -1212,13 +1357,12 @@ struct ggml_icl_reduceadd_task final : ggml_icl_task {
     ocl_kernel kernel { nullptr, clReleaseKernel };
 
     ggml_icl_reduceadd_task(const ggml_tensor * input, const ggml_tensor * output, const ggml_icl_task & producer) :
-        ggml_icl_task("reduceadd", output, ggml_icl_task::ggml_icl_task_type::ReduceAdd), input(input) {
+        ggml_icl_task("reduceadd", output, ggml_icl_task::task_type::ReduceAdd), input(input) {
         dependencies.emplace("input", &producer);
     }
 
-    std::optional<int> configure(ggml_icl_device_instance & device) override {
+    void compile_kernel(ggml_icl_device_instance & device) override {
         kernel = device.get_kernel("elementwise.cl", "icl_reduceadd", ggml_icl_input_options(input->type));
-        return std::nullopt;
     }
 
     void prepare(ggml_icl_graph_memory & memory) override {
@@ -1251,21 +1395,33 @@ struct ggml_icl_glu_task final : ggml_icl_task {
 
     ggml_icl_glu_task(const ggml_tensor * output, ggml_glu_op op, float clamp_limit,
                       const ggml_tensor * gate_src, const ggml_tensor * up_src) :
-        ggml_icl_task(output, ggml_icl_task::ggml_icl_task_type::Glu), gate(gate_src), up(up_src), activation(op),
+        ggml_icl_task(output, ggml_icl_task::task_type::Glu), gate(gate_src), up(up_src), activation(op),
         swapped(!up && ggml_get_op_params_i32(output, 1) != 0),
         alpha(op == GGML_GLU_OP_SWIGLU_CLAMP ? 1.0f : ggml_get_op_params_f32(output, 2)), limit(clamp_limit) {}
 
     explicit ggml_icl_glu_task(const ggml_tensor * output) :
         ggml_icl_glu_task(output, ggml_get_glu_op(output), ggml_get_op_params_f32(output, 3), output->src[0], output->src[1]) {}
 
-    std::optional<int> configure(ggml_icl_device_instance & device) override {
+    std::optional<int> configure(ggml_icl_device_instance &) override {
         const ggml_tensor * dst = quantized ? quantized->input : output;
         constexpr size_t lanes = 16;
         constexpr size_t elements_per_lane = 8;
         tiled = dst->ne[0] % (lanes * elements_per_lane) == 0;
+        return std::nullopt;
+    }
+
+    bool try_fuse_output_quantize(std::unique_ptr<ggml_icl_quantize_task> & task, ggml_type type) override {
+        if (type != GGML_TYPE_Q8_1_X4 || !tiled) {
+            return false;
+        }
+        quantized = std::move(task);
+        return true;
+    }
+
+    void compile_kernel(ggml_icl_device_instance & device) override {
+        const ggml_tensor * dst = quantized ? quantized->input : output;
         const char * kernel_name = quantized ? "icl_glu8x16_q8_1_x4" : tiled ? "icl_glu8x16" : "icl_glu";
         kernel = device.get_kernel("glu.cl", kernel_name, ggml_icl_input_options(dst->type));
-        return std::nullopt;
     }
 
     void prepare(ggml_icl_graph_memory & memory) override {
@@ -1318,11 +1474,10 @@ struct ggml_icl_clamp_task final : ggml_icl_task {
     ocl_kernel kernel { nullptr, clReleaseKernel };
 
     explicit ggml_icl_clamp_task(const ggml_tensor * output) :
-        ggml_icl_task(output, ggml_icl_task::ggml_icl_task_type::Clamp) {}
+        ggml_icl_task(output, ggml_icl_task::task_type::Clamp) {}
 
-    std::optional<int> configure(ggml_icl_device_instance & device) override {
+    void compile_kernel(ggml_icl_device_instance & device) override {
         kernel = device.get_kernel("elementwise.cl", "icl_clamp", ggml_icl_input_options(output->type));
-        return std::nullopt;
     }
 
     void prepare(ggml_icl_graph_memory & memory) override {
@@ -1360,7 +1515,7 @@ struct ggml_icl_mulmat_task final : ggml_icl_task {
     sgrow_kernel sgrow;
 
     ggml_icl_mulmat_task(const ggml_tensor * mat, const ggml_icl_quantize_task & quantized, const ggml_icl_task & producer) :
-        ggml_icl_task(mat, ggml_icl_task::ggml_icl_task_type::MulMat), mat(mat), quantized(quantized) {
+        ggml_icl_task(mat, ggml_icl_task::task_type::MulMat), mat(mat), quantized(quantized) {
         dependencies.emplace("input", &producer);
     }
 
@@ -1368,17 +1523,26 @@ struct ggml_icl_mulmat_task final : ggml_icl_task {
         const bool by_id = mat->op == GGML_OP_MUL_MAT_ID;
         sgrow = sgrow_kernel(by_id ? sgrow_kernel::Mode::Mmid : sgrow_kernel::Mode::Mm,
                              mat->src[0]->ne[0], mat->src[1]->ne[1], by_id ? mat->src[2]->ne[0] : 0);
+        sgrow.configure(device);
         if (reduce_output && (!by_id || sgrow.k_coop != 1 || sgrow.mmid_exp_batch <= 1 ||
                 sgrow.mmid_exp_batch != static_cast<size_t>(mat->src[2]->ne[0]) ||
                 sgrow.mmid_exp_batch > sgrow_kernel::sgsize || sgrow.cols_per_group != 1)) {
             return static_cast<int>(ConfigureError::CannotReduce);
         }
-        std::string options = sgrow.options(mat->src[0]->type, device);
+        return std::nullopt;
+    }
+
+    std::vector<quantize_request> query_inputs_quantize() const override {
+        return { { mat->src[1], GGML_TYPE_Q8_1_X4, true } };
+    }
+
+    void compile_kernel(ggml_icl_device_instance & device) override {
+        const bool by_id = mat->op == GGML_OP_MUL_MAT_ID;
+        std::string options = sgrow.options(mat->src[0]->type);
         if (reduce_output) {
             options += " -D MMID_REDUCE_EXPERTS=1";
         }
         kernel = device.get_kernel(sgrow.kernel_file, by_id ? "mul_mat_id_vec_sgrow_iqk" : "mul_mat_vec_sgrow_iqk", options);
-        return std::nullopt;
     }
 
     void prepare(ggml_icl_graph_memory & memory) override {
@@ -1418,16 +1582,14 @@ struct ggml_icl_mulmat_task final : ggml_icl_task {
         dispatch.arg(params_index + 1, offsets);
 
         const size_t local[] = { sgrow_kernel::sgsize * sgrow.k_coop, sgrow.num_subgroups, 1 };
-        const size_t global[] = { nrows / sgrow_kernel::rows_per_group * local[0], by_id ? size_t(ids->ne[0]) : size_t(ggml_nrows(input)) / sgrow.cols_per_group, 1 };
+        const size_t global[] = { nrows / sgrow_kernel::rows_per_group * local[0], by_id ? size_t(ids->ne[0]) : size_t(ggml_nrows(input)) / sgrow.cols_per_group, by_id ? size_t(ne12) : 1 };
         if (by_id) {
             struct {
                 ggml_icl_mulmat_params common;
-                cl_uint num_experts, ne11, expert_i1, nbi1;
-            } kernel_params { params, ne02, ne11, 0, static_cast<cl_uint>(ids->nb[1] / sizeof(int32_t)) };
-            for (; kernel_params.expert_i1 < ne12; ++kernel_params.expert_i1) {
-                dispatch.arg(params_index, kernel_params);
-                dispatch.enqueue(3, global, local);
-            }
+                cl_uint num_experts, ne11, nbi1;
+            } kernel_params { params, ne02, ne11, static_cast<cl_uint>(ids->nb[1] / sizeof(int32_t)) };
+            dispatch.arg(params_index, kernel_params);
+            dispatch.enqueue(3, global, local);
         } else {
             const struct {
                 ggml_icl_mulmat_params common;
@@ -1455,7 +1617,7 @@ struct ggml_icl_moe_gateup_task final : ggml_icl_task {
 
     ggml_icl_moe_gateup_task(std::unique_ptr<ggml_icl_mulmat_task> gate_task, std::unique_ptr<ggml_icl_mulmat_task> up_task,
                              std::unique_ptr<ggml_icl_glu_task> glu_task) :
-        ggml_icl_task("moe_gateup", glu_task->output, ggml_icl_task::ggml_icl_task_type::MoeGateUp),
+        ggml_icl_task("moe_gateup", glu_task->output, ggml_icl_task::task_type::MoeGateUp),
         gate(std::move(gate_task)), up(std::move(up_task)), glu(std::move(glu_task)) {
         const ggml_tensor * gate_mat = gate->mat;
         const ggml_tensor * up_mat = up->mat;
@@ -1469,7 +1631,7 @@ struct ggml_icl_moe_gateup_task final : ggml_icl_task {
 
     ggml_icl_moe_gateup_task(std::unique_ptr<ggml_icl_mulmat_task> gateup_task,
                              std::unique_ptr<ggml_icl_glu_task> glu_task) :
-        ggml_icl_task("moe_gateup", glu_task->output, ggml_icl_task::ggml_icl_task_type::MoeGateUp),
+        ggml_icl_task("moe_gateup", glu_task->output, ggml_icl_task::task_type::MoeGateUp),
         gateup(std::move(gateup_task)), glu(std::move(glu_task)) {
         GGML_ASSERT(gateup->mat->op == GGML_OP_MUL_MAT_ID);
         dependencies = gateup->dependencies;
@@ -1490,12 +1652,22 @@ struct ggml_icl_moe_gateup_task final : ggml_icl_task {
 
         const ggml_tensor * mat = gateup ? gateup->mat : gate->mat;
         sgrow = sgrow_kernel(sgrow_kernel::Mode::MmidDual, mat->src[0]->ne[0], mat->src[1]->ne[1], mat->src[2]->ne[0]);
+        sgrow.configure(device);
         if (sgrow.k_coop != 1 || sgrow_kernel::sgsize * sgrow.num_subgroups > device.max_work_group_size) {
             return static_cast<int>(ConfigureError::CannotFuse);
         }
-        const std::string options = sgrow.options(mat->src[0]->type, device);
-        kernel = device.get_kernel(sgrow.kernel_file, "mul_mat_id_dual_vec_sgrow_iqk", options);
         return std::nullopt;
+    }
+
+    std::vector<quantize_request> query_inputs_quantize() const override {
+        const ggml_tensor * mat = gateup ? gateup->mat : gate->mat;
+        return { { mat->src[1], GGML_TYPE_Q8_1_X4, sgrow.act_share == 0 } };
+    }
+
+    void compile_kernel(ggml_icl_device_instance & device) override {
+        const ggml_tensor * mat = gateup ? gateup->mat : gate->mat;
+        const std::string options = sgrow.options(mat->src[0]->type);
+        kernel = device.get_kernel(sgrow.kernel_file, "mul_mat_id_dual_vec_sgrow_iqk", options);
     }
 
     void prepare(ggml_icl_graph_memory & memory) override {
@@ -1543,21 +1715,19 @@ struct ggml_icl_moe_gateup_task final : ggml_icl_task {
         dispatch.arg(11, glu->limit);
 
         const size_t local[] = { sgrow_kernel::sgsize * sgrow.k_coop, sgrow.num_subgroups, 1 };
-        const size_t global[] = { nrows / sgrow_kernel::rows_per_group * local[0], 2 * size_t(ids->ne[0]), 1 };
+        const size_t global[] = { nrows / sgrow_kernel::rows_per_group * local[0], 2 * size_t(ids->ne[0]), size_t(ne12) };
         auto params = ggml_icl_make_mulmat_params(mat, nrows * static_cast<cl_uint>(output->ne[1]), fusion_flags);
         params.stride_d = nrows;
         struct {
             ggml_icl_mulmat_params common;
-            cl_uint num_experts, ne11, expert_i1, nbi1;
+            cl_uint num_experts, ne11, nbi1;
         } kernel_params {
             params,
-            static_cast<cl_uint>(weights->ne[2]), static_cast<cl_uint>(input->ne[1]), 0,
+            static_cast<cl_uint>(weights->ne[2]), static_cast<cl_uint>(input->ne[1]),
             static_cast<cl_uint>(ids->nb[1] / sizeof(int32_t)),
         };
-        for (; kernel_params.expert_i1 < ne12; ++kernel_params.expert_i1) {
-            dispatch.arg(7, kernel_params);
-            dispatch.enqueue(3, global, local);
-        }
+        dispatch.arg(7, kernel_params);
+        dispatch.enqueue(3, global, local);
     }
 };
 
@@ -1882,7 +2052,7 @@ static void ggml_icl_build_tasks(ggml_icl_device_instance & device, const ggml_c
     const auto create_quantize_task = [&](const ggml_tensor * input) -> std::pair<const ggml_icl_quantize_task &, const ggml_icl_task &> {
         const auto producer = producers.find(input);
         if (producer != producers.end() && ggml_node_has_n_uses(graph, producer->second.node_index, 1)) {
-            if (producer->second.task->type == ggml_icl_task::ggml_icl_task_type::Glu) {
+            if (producer->second.task->type == ggml_icl_task::task_type::Glu) {
                 auto & glu = static_cast<ggml_icl_glu_task &>(*producer->second.task);
                 glu.quantized = std::make_unique<ggml_icl_quantize_task>(input);
                 glu.output = nullptr;
@@ -2057,16 +2227,28 @@ static void ggml_icl_build_tasks(ggml_icl_device_instance & device, const ggml_c
         }
     };
 
+    std::multimap<const ggml_tensor *, std::pair<ggml_type, bool>> quantize_requests;
     for (size_t task_index = 0; task_index < tasks.size();) {
         ggml_icl_task & task = *tasks[task_index];
         const auto error = task.configure(device);
         if (!error) {
+            for (const auto & request : task.query_inputs_quantize()) {
+                const auto range = quantize_requests.equal_range(request.tensor);
+                const auto existing = std::find_if(range.first, range.second, [&](const auto & entry) {
+                    return entry.second.first == request.type;
+                });
+                if (existing == range.second) {
+                    quantize_requests.emplace(request.tensor, std::make_pair(request.type, request.required));
+                } else {
+                    existing->second.second |= request.required;
+                }
+            }
             ++task_index;
             continue;
         }
 
         switch (task.type) {
-            case ggml_icl_task::ggml_icl_task_type::MoeGateUp: {
+            case ggml_icl_task::task_type::MoeGateUp: {
                 auto & moe = static_cast<ggml_icl_moe_gateup_task &>(task);
                 switch (static_cast<ggml_icl_moe_gateup_task::ConfigureError>(*error)) {
                     case ggml_icl_moe_gateup_task::ConfigureError::CannotFuse: {
@@ -2102,7 +2284,7 @@ static void ggml_icl_build_tasks(ggml_icl_device_instance & device, const ggml_c
                         GGML_ASSERT(false);
                 }
             }
-            case ggml_icl_task::ggml_icl_task_type::MulMat: {
+            case ggml_icl_task::task_type::MulMat: {
                 auto & mulmat = static_cast<ggml_icl_mulmat_task &>(task);
                 switch (static_cast<ggml_icl_mulmat_task::ConfigureError>(*error)) {
                     case ggml_icl_mulmat_task::ConfigureError::CannotReduce: {
@@ -2121,6 +2303,10 @@ static void ggml_icl_build_tasks(ggml_icl_device_instance & device, const ggml_c
             default:
                 GGML_ASSERT(false);
         }
+    }
+
+    for (const auto & task : tasks) {
+        task->compile_kernel(device);
     }
 }
 
@@ -2183,7 +2369,7 @@ static ggml_status ggml_icl_compute_tasks(ggml_icl_device_context & ctx, ggml_ic
         GGML_LOG_ERROR("ICL: %s failed: %s\n", current ? current->name : "graph sync", error.what());
         return GGML_STATUS_FAILED;
     }
-    if (++ctx.instance.compute_calls == 1000) {
+    if (++ctx.instance.compute_calls == 5000) {
         ctx.instance.profile_dispatches();
     }
     return GGML_STATUS_SUCCESS;
@@ -2499,7 +2685,7 @@ ggml_icl_buffer_arg ggml_icl_graph_memory::acquire_tensor(const ggml_tensor * te
     if (!icl_allocated) {
         auto & wrapper = borrowed[base];
         if (!wrapper.buffer) {
-            auto allocation = ctx.device->platform->make_buffer(ctx.queue.get(), 0, size, true, base,
+            auto allocation = ctx.device->platform->make_buffer_with_host(ctx.queue.get(), size, base,
                     ctx.device->svm_fine_grain_system, ctx.device->host_ptr_alignment);
             wrapper.buffer = std::move(allocation.buffer);
             wrapper.ready = std::move(allocation.ready);
@@ -2572,8 +2758,8 @@ static ggml_backend_buffer_t ggml_backend_icl_buffer_type_alloc_buffer(ggml_back
     auto * device = static_cast<ggml_icl_device_instance *>(buft->context);
     const auto queue = device->buffer_queue.get();
     try {
-        auto allocation = device->platform->make_buffer(queue, device->svm_alloc_flags, std::max<size_t>(size, 1),
-            true, nullptr, false, device->host_ptr_alignment);
+        auto allocation = device->platform->make_buffer_without_host(queue, device->svm_alloc_flags,
+            std::max<size_t>(size, 1), device->host_ptr_alignment);
         allocation.buffer->pass_to_cpu(queue, 0, 0);
         return ggml_backend_buffer_init(buft, ggml_backend_icl_buffer_i, allocation.buffer.release(), size);
     } catch (const std::exception & error) {
@@ -2582,8 +2768,9 @@ static ggml_backend_buffer_t ggml_backend_icl_buffer_type_alloc_buffer(ggml_back
     }
 }
 
-static size_t ggml_backend_icl_buffer_type_get_alignment(ggml_backend_buffer_type_t) {
-    return TENSOR_ALIGNMENT;
+static size_t ggml_backend_icl_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
+    const auto * device = static_cast<const ggml_icl_device_instance *>(buft->context);
+    return device->host_ptr_alignment;
 }
 
 static size_t ggml_backend_icl_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
@@ -2635,7 +2822,7 @@ static void ggml_backend_icl_device_props(ggml_backend_dev_t dev, ggml_backend_d
     props->description = ggml_backend_icl_device_description(dev);
     props->type = ggml_backend_icl_device_type(dev);
     ggml_backend_icl_device_memory(dev, &props->memory_free, &props->memory_total);
-    props->caps.buffer_from_host_ptr = static_cast<ggml_icl_device_instance *>(dev->context)->svm_fine_grain_system;
+    props->caps.buffer_from_host_ptr = static_cast<ggml_icl_device_instance *>(dev->context)->enable_zerocopy_host_buffer;
     props->caps.mmap_support = true;
 }
 
@@ -2650,10 +2837,68 @@ static void ggml_backend_icl_free(ggml_backend_t backend) {
     delete backend;
 }
 
+static void ggml_backend_icl_synchronize(ggml_backend_t backend) {
+    auto * ctx = static_cast<ggml_icl_device_context *>(backend->context);
+    std::lock_guard<std::mutex> lock(ctx->ownership_mutex);
+    ggml_icl_check(clFinish(ctx->queue.get()), "clFinish");
+}
+
+static ggml_backend_event_t ggml_backend_icl_device_event_new(ggml_backend_dev_t dev) {
+    auto * device = static_cast<ggml_icl_device_instance *>(dev->context);
+    auto state = std::make_unique<ggml_icl_event>();
+    state->context = device->context();
+    auto event = std::make_unique<ggml_backend_event>();
+    event->device = dev;
+    event->context = state.release();
+    return event.release();
+}
+
+static void ggml_backend_icl_device_event_free(ggml_backend_dev_t, ggml_backend_event_t event) {
+    delete static_cast<ggml_icl_event *>(event->context);
+    delete event;
+}
+
+static void ggml_backend_icl_device_event_synchronize(ggml_backend_dev_t, ggml_backend_event_t event) {
+    auto * state = static_cast<ggml_icl_event *>(event->context);
+    GGML_ASSERT(state && state->event);
+    const cl_event event_handle = state->event.get();
+    ggml_icl_check(clWaitForEvents(1, &event_handle), "clWaitForEvents(event)");
+}
+
+static void ggml_backend_icl_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
+    auto * ctx = static_cast<ggml_icl_device_context *>(backend->context);
+    auto * state = static_cast<ggml_icl_event *>(event->context);
+    std::lock_guard<std::mutex> lock(ctx->ownership_mutex);
+    cl_event output = nullptr;
+    const cl_int status = clEnqueueMarkerWithWaitList(ctx->queue.get(), 0, nullptr, &output);
+    auto recorded = ggml_icl_check_event(status, output, "clEnqueueMarkerWithWaitList");
+    GGML_ASSERT(recorded);
+    state->event = std::move(recorded);
+    state->context = ctx->device->context();
+}
+
+static void ggml_backend_icl_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
+    auto * ctx = static_cast<ggml_icl_device_context *>(backend->context);
+    auto * state = static_cast<ggml_icl_event *>(event->context);
+    GGML_ASSERT(state && state->event);
+    const cl_event event_handle = state->event.get();
+    std::lock_guard<std::mutex> lock(ctx->ownership_mutex);
+    if (state->context == ctx->device->context()) {
+        ggml_icl_check(clEnqueueBarrierWithWaitList(ctx->queue.get(), 1, &event_handle, nullptr),
+                "clEnqueueBarrierWithWaitList");
+    } else {
+        ggml_icl_check(clWaitForEvents(1, &event_handle), "clWaitForEvents(event wait)");
+    }
+}
+
 static cl_command_queue ggml_icl_create_queue(const ggml_icl_device_instance & device, bool ooo, bool profile, cl_int * status) {
 #ifndef CL_QUEUE_THROTTLE_KHR
     constexpr cl_queue_properties CL_QUEUE_THROTTLE_KHR = 0x1097;
     constexpr cl_queue_properties CL_QUEUE_THROTTLE_HIGH_KHR = 1 << 0;
+#endif
+#ifndef CL_QUEUE_PRIORITY_KHR
+    constexpr cl_queue_properties CL_QUEUE_PRIORITY_KHR = 0x1096;
+    constexpr cl_queue_properties CL_QUEUE_PRIORITY_HIGH_KHR = 1 << 0;
 #endif
     std::vector<cl_queue_properties> properties;
     cl_queue_properties queue_prop = 0;
@@ -2666,6 +2911,10 @@ static cl_command_queue ggml_icl_create_queue(const ggml_icl_device_instance & d
     if (device.throttle_hints) {
         properties.push_back(CL_QUEUE_THROTTLE_KHR);
         properties.push_back(CL_QUEUE_THROTTLE_HIGH_KHR);
+    }
+    if (device.platform->priority_hints) {
+        properties.push_back(CL_QUEUE_PRIORITY_KHR);
+        properties.push_back(CL_QUEUE_PRIORITY_HIGH_KHR);
     }
     properties.push_back(cl_queue_properties(0));
     return clCreateCommandQueueWithProperties(device.context(), device.id, properties.data(), status);
@@ -2687,7 +2936,10 @@ static ggml_backend_t ggml_backend_icl_device_init(ggml_backend_dev_t dev, const
         ggml_backend_i result = {};
         result.get_name = ggml_backend_icl_name;
         result.free = ggml_backend_icl_free;
+        result.synchronize = ggml_backend_icl_synchronize;
         result.graph_compute = ggml_icl_graph_compute;
+        result.event_record = ggml_backend_icl_event_record;
+        result.event_wait = ggml_backend_icl_event_wait;
         result.graph_optimize = ggml_icl_graph_optimize;
         return result;
     }();
@@ -2697,15 +2949,22 @@ static ggml_backend_t ggml_backend_icl_device_init(ggml_backend_dev_t dev, const
 
 static ggml_backend_buffer_type_t ggml_backend_icl_device_buffer_type(ggml_backend_dev_t dev) {
     auto * device = static_cast<ggml_icl_device_instance *>(dev->context);
-    return device->svm_fine_grain_system ? ggml_backend_cpu_buffer_type() : &device->buffer_type;
+    return &device->buffer_type;
 }
 
 static ggml_backend_buffer_t ggml_backend_icl_device_buffer_from_host_ptr(ggml_backend_dev_t dev, void * ptr, size_t size, size_t) {
     auto * device = static_cast<ggml_icl_device_instance *>(dev->context);
-    if (!device->svm_fine_grain_system) {
+    if (!device->enable_zerocopy_host_buffer || !ptr) {
         return nullptr;
     }
-    return ggml_backend_cpu_buffer_from_ptr(ptr, size);
+    try {
+        auto buffer = device->platform->make_zerocopy_buffer(device->buffer_queue.get(), size, ptr,
+            device->svm_fine_grain_system, true);
+        return ggml_backend_buffer_init(&device->buffer_type, ggml_backend_icl_buffer_i, buffer.release(), size);
+    } catch (const std::exception & error) {
+        GGML_LOG_ERROR("ICL: failed to wrap %zu bytes of host pointer memory: %s\n", size, error.what());
+        return nullptr;
+    }
 }
 
 static bool ggml_backend_icl_device_supports_op(ggml_backend_dev_t, const ggml_tensor * op) {
@@ -2787,11 +3046,48 @@ static const char * ggml_icl_opencl_c_std(cl_device_id id, std::string_view devi
     return version.rfind("OpenCL C 2.", 0) == 0 ? "CL2.0" : nullptr;
 }
 
-static ocl_context ggml_icl_create_context(cl_platform_id platform, const std::vector<cl_device_id> & ids, cl_int * status) {
-    const cl_context_properties properties[] = {
-        CL_CONTEXT_PLATFORM, reinterpret_cast<cl_context_properties>(platform), 0,
+static void CL_CALLBACK ggml_icl_context_notify(const char * errinfo, const void *, size_t, void *) {
+    if (!errinfo) {
+        return;
+    }
+    if (std::string_view(errinfo).find("consider using following local workgroup size:") != std::string_view::npos) {
+        return;
+    }
+    static std::mutex log_mutex;
+    std::lock_guard<std::mutex> lock(log_mutex);
+    GGML_LOG_WARN("ICL: OpenCL: %s\n", errinfo);
+}
+
+static std::string ggml_icl_platform_string(cl_platform_id id, cl_platform_info property) {
+    size_t size = 0;
+    if (clGetPlatformInfo(id, property, 0, nullptr, &size) != CL_SUCCESS || size == 0) {
+        return {};
+    }
+    std::string result(size, '\0');
+    if (clGetPlatformInfo(id, property, size, result.data(), nullptr) != CL_SUCCESS) {
+        return {};
+    }
+    result.pop_back();
+    return result;
+}
+
+static ocl_context ggml_icl_create_context(cl_platform_id platform, const std::string & platform_extensions,
+        const std::vector<cl_device_id> & ids, cl_int * status) {
+#ifndef CL_CONTEXT_SHOW_DIAGNOSTICS_INTEL
+    constexpr cl_context_properties CL_CONTEXT_SHOW_DIAGNOSTICS_INTEL = 0x4106;
+#endif
+#ifndef CL_CONTEXT_DIAGNOSTICS_LEVEL_BAD_INTEL
+    constexpr cl_bitfield CL_CONTEXT_DIAGNOSTICS_LEVEL_BAD_INTEL = 0x2;
+#endif
+    std::vector<cl_context_properties> properties = {
+        CL_CONTEXT_PLATFORM, reinterpret_cast<cl_context_properties>(platform),
     };
-    cl_context context = clCreateContext(properties, static_cast<cl_uint>(ids.size()), ids.data(), nullptr, nullptr, status);
+    if (platform_extensions.find(" cl_intel_driver_diagnostics ") != std::string::npos) {
+        properties.push_back(CL_CONTEXT_SHOW_DIAGNOSTICS_INTEL);
+        properties.push_back(CL_CONTEXT_DIAGNOSTICS_LEVEL_BAD_INTEL);
+    }
+    properties.push_back(0);
+    cl_context context = clCreateContext(properties.data(), static_cast<cl_uint>(ids.size()), ids.data(), ggml_icl_context_notify, nullptr, status);
     if (!context) {
         return {};
     }
@@ -2810,6 +3106,7 @@ ggml_icl_device_instance::ggml_icl_device_instance(cl_device_id device_id) : id(
     endian_little = query_bool(CL_DEVICE_ENDIAN_LITTLE);
 
     extensions = " " + ggml_icl_device_string(id, CL_DEVICE_EXTENSIONS) + " ";
+    intel_split_work_group_barrier = extensions.find(" cl_intel_split_work_group_barrier ") != std::string::npos;
     opencl_version = ggml_icl_device_string(id, CL_DEVICE_VERSION);
     opencl_c_std = ggml_icl_opencl_c_std(id, opencl_version);
 
@@ -2880,6 +3177,14 @@ ggml_icl_device_instance::ggml_icl_device_instance(cl_device_id device_id) : id(
         }
     }
     svm_fine_grain_system = svm_status == CL_SUCCESS && (svm_caps & CL_DEVICE_SVM_FINE_GRAIN_SYSTEM) != 0;
+    enable_zerocopy_host_buffer = svm_fine_grain_system;
+    if (const char * value = std::getenv("GGML_ICL_ZEROCOPY_HOST")) {
+        if (std::string_view(value) == "0") {
+            enable_zerocopy_host_buffer = false;
+        } else if (std::string_view(value) == "1") {
+            enable_zerocopy_host_buffer = true;
+        }
+    }
 
     description = ggml_icl_device_string(id, CL_DEVICE_NAME);
     if (description.empty()) {
@@ -2928,6 +3233,9 @@ ggml_icl_instance::ggml_icl_instance() {
         result.buffer_from_host_ptr = ggml_backend_icl_device_buffer_from_host_ptr;
         result.supports_op = ggml_backend_icl_device_supports_op;
         result.supports_buft = ggml_backend_icl_device_supports_buft;
+        result.event_new = ggml_backend_icl_device_event_new;
+        result.event_free = ggml_backend_icl_device_event_free;
+        result.event_synchronize = ggml_backend_icl_device_event_synchronize;
         return result;
     }();
 
@@ -3014,14 +3322,17 @@ ggml_icl_instance::ggml_icl_instance() {
             continue;
         }
 
+        const auto platform_extensions = " " + ggml_icl_platform_string(platform, CL_PLATFORM_EXTENSIONS) + " ";
+        const bool has_priority_hints = platform_extensions.find(" cl_khr_priority_hints ") != std::string::npos;
         std::vector<cl_device_id> candidate_ids;
         for (const auto & device : candidates) {
             candidate_ids.push_back(device->id);
         }
         cl_int status = CL_SUCCESS;
         if (candidates.size() > 1) {
-            if (auto context = ggml_icl_create_context(platform, candidate_ids, &status)) {
-                auto platform_context = std::make_shared<ggml_icl_platform_context>(platform, std::move(context));
+            if (auto context = ggml_icl_create_context(platform, platform_extensions, candidate_ids, &status)) {
+                auto platform_context = std::make_shared<ggml_icl_platform_context>(
+                    platform, std::move(context), has_priority_hints, *this);
                 for (auto & device : candidates) {
                     device->platform = platform_context;
                 }
@@ -3033,23 +3344,22 @@ ggml_icl_instance::ggml_icl_instance() {
             if (device->platform) {
                 continue;
             }
-            auto context = ggml_icl_create_context(platform, { device->id }, &status);
+            auto context = ggml_icl_create_context(platform, platform_extensions, { device->id }, &status);
             if (!context) {
                 GGML_LOG_WARN("ICL: failed to create OpenCL context for %s (%d)\n", device->description.c_str(), status);
                 continue;
             }
-            device->platform = std::make_shared<ggml_icl_platform_context>(platform, std::move(context));
+                    device->platform = std::make_shared<ggml_icl_platform_context>(
+                        platform, std::move(context), has_priority_hints, *this);
         }
         for (auto & device : candidates) {
             if (!device->platform) {
                 continue;
             }
-            if (!device->svm_fine_grain_system) {
-                device->buffer_queue.reset(ggml_icl_create_queue(*device, false, false, &status));
-                if (status != CL_SUCCESS || !device->buffer_queue) {
-                    GGML_LOG_WARN("ICL: failed to create buffer queue for %s (%d)\n", device->description.c_str(), status);
-                    continue;
-                }
+            device->buffer_queue.reset(ggml_icl_create_queue(*device, false, false, &status));
+            if (status != CL_SUCCESS || !device->buffer_queue) {
+                GGML_LOG_WARN("ICL: failed to create buffer queue for %s (%d)\n", device->description.c_str(), status);
+                continue;
             }
             devices.push_back(std::move(device));
         }

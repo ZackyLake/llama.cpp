@@ -10,7 +10,7 @@
 #define MAT_VEC_FUSION_FLAGS_SCALE0_PER_TOKEN 0x80
 #define MAT_VEC_FUSION_FLAGS_SCALE1_PER_TOKEN 0x100
 
-#define MMVEC_BUFFER_ARGS const __global A_TYPE * weights, const __global B_TYPEV4 * activations, \
+#define MMVEC_BUFFER_ARGS const __global A_TYPE * weights, const __global B_TYPE * activations, \
     __global D_TYPE * output, const __global D_TYPE * fuse0, const __global D_TYPE * fuse1
 #define MMVECID_BUFFER_ARGS MMVEC_BUFFER_ARGS, const __global int32_t * ids
 #define MMVECID_DUAL_BUFFER_ARGS MMVECID_BUFFER_ARGS, const __global A_TYPE * weights1
@@ -32,7 +32,6 @@ typedef struct {
 #ifdef MUL_MAT_ID
     uint32_t num_experts;
     uint32_t ne11;
-    uint32_t expert_i1;
     uint32_t nbi1;
 #else
     uint32_t ne11;
@@ -59,6 +58,7 @@ typedef struct {
 #define MMVECID_DUAL_KERNEL_ARGS MMVECID_DUAL_BUFFER_ARGS, mmvec_params params, mmvec_buffer_offsets offsets
 
 // the dual kernel interleaves two work items per id along dim 1
+#define MMID_EXPERT_I1 ((uint32_t)get_group_id(2))
 #ifdef MUL_MAT_ID_DUAL
 #define MMID_EXPERT_I0 ((uint32_t)get_global_id(1) >> 1)
 #define MMID_NUM_IDS ((uint32_t)get_global_size(1) >> 1)
@@ -103,15 +103,15 @@ static inline void get_offsets(const mmvec_params params,
 #endif
     *b_offset =
 #ifdef MUL_MAT_ID
-            (expert_i0 % params.ne11) * params.stride_b + params.expert_i1 * params.batch_stride_b;
+            (expert_i0 % params.ne11) * params.stride_b + MMID_EXPERT_I1 * params.batch_stride_b;
 #else
             batch_idx * params.batch_stride_b + column * params.stride_b;
 #endif
     *d_offset =
 #ifdef MMID_REDUCE_EXPERTS
-            params.expert_i1 * params.batch_stride_d;
+            MMID_EXPERT_I1 * params.batch_stride_d;
 #elif defined(MUL_MAT_ID)
-            expert_i0 * params.stride_d + params.expert_i1 * params.batch_stride_d;
+            expert_i0 * params.stride_d + MMID_EXPERT_I1 * params.batch_stride_d;
 #else
             batch_idx * params.batch_stride_d + column * params.stride_d;
 #endif

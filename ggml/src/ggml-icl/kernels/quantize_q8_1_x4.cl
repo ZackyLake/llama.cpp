@@ -1,3 +1,6 @@
+#ifndef GGML_ICL_QUANTIZE_Q8_1_X4_CL
+#define GGML_ICL_QUANTIZE_Q8_1_X4_CL
+
 #include "opencl_common.cl"
 
 static inline char8 subgroup_quantize_q8_1_x4(float8 values, __private float * scale, __private int * sum) {
@@ -17,6 +20,25 @@ static inline char8 subgroup_quantize_q8_1_x4(float8 values, __private float * s
     *scale = d;
     *sum = total;
     return convert_char8(quantized);
+}
+
+static inline char16 subgroup_quantize_q8_1_x8(float16 values, const uint sibling_mask, __private float * scale, __private int * sum) {
+    const float8 absmax = fmax(fabs(values.lo), fabs(values.hi));
+    const float4 absmax2 = fmax(absmax.lo, absmax.hi);
+    float amax = fmax(fmax(absmax2.x, absmax2.y), fmax(absmax2.z, absmax2.w));
+    amax = fmax(amax, sub_group_shuffle_xor(amax, sibling_mask));
+
+    const float d = amax / 127.0f;
+    const float id = d != 0.0f ? 1.0f/d : 0.0f;
+    const int16 quantized = convert_int16(round(values * id));
+
+    const int8 partial = quantized.lo + quantized.hi;
+    const int4 partial2 = partial.lo + partial.hi;
+    int total = partial2.x + partial2.y + partial2.z + partial2.w;
+    total += sub_group_shuffle_xor(total, sibling_mask);
+    *scale = d;
+    *sum = total;
+    return convert_char16(quantized);
 }
 
 #ifndef NO_EXPORT
@@ -42,4 +64,6 @@ __kernel void quantize_q8_1_x4(const __global FP_TYPE(INPUT_TYPE) * input, __glo
         dst->ds[lane / 4u] = convert_half2_rte((float2)(scale, scale * sum));
     }
 }
+#endif
+
 #endif

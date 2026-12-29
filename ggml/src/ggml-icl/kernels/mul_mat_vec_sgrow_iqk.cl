@@ -15,7 +15,6 @@ typedef float FLOAT_TYPE;
 #endif
 
 #define SGROW_SUBGROUP_SIZE 16
-typedef block_q8_1_x4_packed128 B_TYPEV4;
 typedef float4 FLOAT_TYPE4;
 
 #define NUM_ROWS 4
@@ -48,6 +47,13 @@ typedef FLOAT_TYPE sgrow_scratch[NUM_ROWS][NUM_K_COOP][NUM_COLS];
 # if MMID_ACT_SHARE <= 0 || MMID_ACT_SHARE % 256 != 0
 #   error MMID_ACT_SHARE must be a positive multiple of 256
 # endif
+# ifdef UNQUANT_ACT
+typedef float B_TYPE;
+#   define B_BLOCK_STEP 4
+#   define NO_EXPORT
+#   include "quantize_q8_1_x4.cl"
+#   undef NO_EXPORT
+# endif
 #define SGROW_ACT_BLOCKS (MMID_ACT_SHARE / QUANT_K)
 #define SGROW_ACT_STAGE_ITERS ((SGROW_ACT_BLOCKS + SGROW_MMID_SUBGROUPS - 1) / SGROW_MMID_SUBGROUPS)
 
@@ -56,6 +62,45 @@ typedef struct {
     int4 qs[SGROW_SUBGROUP_SIZE];
     float ds[SGROW_SUBGROUP_SIZE];
 } sgrow_act_block;
+#endif
+
+#if !defined(UNQUANT_ACT)
+typedef block_q8_1_x4_packed128 B_TYPE;
+# define B_BLOCK_STEP QUANT_K_Q8_1_X4
+#endif
+
+#ifdef MMID_ACT_SHARE
+static inline void act_share_load_k256(const __global B_TYPE * activations, const uint32_t slice_col, __private int4 * qs, __private float * ds) {
+    const uint16_t lane = (uint16_t)(get_sub_group_local_id());
+    const uint16_t row = lane & (uint16_t)(3);
+    const uint16_t subid = lane >> 2u;
+# if defined(SG_A_SHAPE_16x4)
+    const uint16_t qs_idx = (row << 1u) + (subid & (uint16_t)(1));
+    const uint16_t ds_idx = row;
+# elif defined(SG_A_SHAPE_32x2)
+    const uint16_t qs_idx = ((subid & (uint16_t)(1)) << 2u) + row;
+    const uint16_t ds_idx = ((subid & (uint16_t)(1)) << 1u) + (row >> 1u);
+# endif
+
+# ifdef UNQUANT_ACT
+#   if defined(SG_A_SHAPE_16x4)
+    const uint32_t sibling_mask = 4u;
+#   elif defined(SG_A_SHAPE_32x2)
+    const uint32_t sibling_mask = 1u;
+#   endif
+    const uint32_t cluster_idx = ((subid >> 1u) << 3u) + qs_idx;
+    const float16 values = vload16(0, activations + slice_col + cluster_idx * 16u);
+    float scale;
+    int sum;
+    const char16 quantized = subgroup_quantize_q8_1_x8(values, sibling_mask, &scale, &sum);
+    *qs = as_int4(quantized);
+    *ds = scale;
+# else
+    const __global B_TYPE * src = activations + slice_col / QUANT_K_Q8_1_X4 + (subid >> 1u);
+    *qs = src->qs[qs_idx];
+    *ds = (float)(src->ds[ds_idx].x);
+# endif
+}
 #endif
 
 #if defined(INTEL_IP_VERSION) && !defined(SGROW_NOASM)
@@ -121,7 +166,7 @@ static inline void sgrow_iter(const __global A_TYPE * weights,
 # ifdef MMID_ACT_SHARE
                               const __local sgrow_act_block * activations, const bool sync_on_act,
 # else
-                              const __global B_TYPEV4 * activations,
+                              const __global B_TYPE * activations,
 # endif
                               const mmvec_params p, __local iqk_lut * lut,
                               FLOAT_TYPE temp[NUM_COLS], const uint32_t first_row, const uint32_t first_col,
@@ -292,7 +337,7 @@ static inline void sgrow_iter(const __global A_TYPE * weights,
 
 #else
 
-static inline void sgrow_iter(const __global A_TYPE * weights, const __global B_TYPEV4 * activations,
+static inline void sgrow_iter(const __global A_TYPE * weights, const __global B_TYPE * activations,
                               const mmvec_params p, __local iqk_lut * lut,
                               FLOAT_TYPE temp[NUM_COLS], const uint32_t first_row, const uint32_t first_col,
                               const uint32_t a_offset) {
@@ -404,13 +449,13 @@ static inline void post_process_result(const __global D_TYPE * fuse0, const __gl
         if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
             const uint32_t expert_i0 = MMID_EXPERT_I0;
             const uint32_t token_offset = (p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0_PER_TOKEN) != 0 ?
-                    p.expert_i1 * MMID_NUM_IDS : 0;
+                    MMID_EXPERT_I1 * MMID_NUM_IDS : 0;
             value *= (float)(fuse0[token_offset + expert_i0]);
         }
         if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
             const uint32_t expert_i0 = MMID_EXPERT_I0;
             const uint32_t token_offset = (p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1_PER_TOKEN) != 0 ?
-                    p.expert_i1 * MMID_NUM_IDS : 0;
+                    MMID_EXPERT_I1 * MMID_NUM_IDS : 0;
             value *= (float)(fuse1[token_offset + expert_i0]);
         }
 #else
@@ -564,7 +609,7 @@ static inline void output_per_xdim(__global D_TYPE * output, const __global D_TY
 }
 #endif
 
-static inline void compute_outputs(const __global A_TYPE * weights, const __global B_TYPEV4 * activations,
+static inline void compute_outputs(const __global A_TYPE * weights, const __global B_TYPE * activations,
                                    __global D_TYPE * output, const __global D_TYPE * fuse0, const __global D_TYPE * fuse1,
 #ifdef MUL_MAT_ID
                                    const __global int32_t * ids,
@@ -583,15 +628,14 @@ static inline void compute_outputs(const __global A_TYPE * weights, const __glob
     uint32_t d_offset;
 #ifdef MUL_MAT_ID
     const uint32_t expert_i0 = MMID_EXPERT_I0;
-    const int32_t expert = ids[expert_i0 + params.expert_i1 * params.nbi1];
+    const int32_t expert = ids[expert_i0 + MMID_EXPERT_I1 * params.nbi1];
     const bool expert_skip = expert < 0 || (uint32_t) expert >= params.num_experts;
     const uint32_t expert_id = expert_skip ? 0u : (uint32_t) expert;
     get_offsets(params, expert_id, &a_offset, &b_offset, &d_offset);
 #else
     get_offsets(params, &a_offset, &b_offset, &d_offset);
 #endif
-    b_offset /= QUANT_K_Q8_1_X4;
-    activations += b_offset;
+    activations += b_offset / B_BLOCK_STEP;
 
     FLOAT_TYPE temp[NUM_COLS];
 
@@ -601,15 +645,6 @@ static inline void compute_outputs(const __global A_TYPE * weights, const __glob
 
 #ifdef MMID_ACT_SHARE
     const uint16_t stage_lane = (uint16_t)(get_sub_group_local_id());
-    const uint16_t stage_row = stage_lane & (uint16_t)(3);
-    const uint16_t stage_subid = stage_lane >> 2u;
-# if defined(SG_A_SHAPE_16x4)
-    const uint16_t stage_qs_idx = (stage_row << 1u) + (stage_subid & (uint16_t)(1));
-    const uint16_t stage_ds_idx = stage_row;
-# elif defined(SG_A_SHAPE_32x2)
-    const uint16_t stage_qs_idx = ((stage_subid & (uint16_t)(1)) << 2u) + stage_row;
-    const uint16_t stage_ds_idx = ((stage_subid & (uint16_t)(1)) << 1u) + (stage_row >> 1u);
-# endif
     for (uint32_t chunk_col = 0; chunk_col < params.ncols; chunk_col += MMID_ACT_SHARE) {
         // each subgroup stages whole QUANT_K slices, strided by the subgroup count
         const uint16_t stage_subgroup = (uint16_t)(get_local_id(1));
@@ -618,9 +653,11 @@ static inline void compute_outputs(const __global A_TYPE * weights, const __glob
                 const uint32_t candidate = stage_subgroup + iter * SGROW_MMID_SUBGROUPS;
                 const uint32_t slice = candidate < SGROW_ACT_BLOCKS ? candidate : stage_subgroup;
                 const uint32_t slice_col = min(chunk_col + slice * QUANT_K, params.ncols - QUANT_K);
-                const __global B_TYPEV4 * src = activations + slice_col / QUANT_K_Q8_1_X4 + (stage_subid >> 1u);
-                act_share[slice].qs[stage_lane] = src->qs[stage_qs_idx];
-                act_share[slice].ds[stage_lane] = (float)(src->ds[stage_ds_idx].x);
+                int4 qs;
+                float ds;
+                act_share_load_k256(activations, slice_col, &qs, &ds);
+                act_share[slice].qs[stage_lane] = qs;
+                act_share[slice].ds[stage_lane] = ds;
             }
         }
         const uint32_t num_slices = min((uint32_t)SGROW_ACT_BLOCKS, (params.ncols - chunk_col + QUANT_K - 1u) / QUANT_K);
@@ -696,7 +733,7 @@ __kernel void mul_mat_id_dual_vec_sgrow_iqk(MMVECID_DUAL_KERNEL_ARGS, GLU_ARGS) 
     __local sgrow_act_block act_share[SGROW_ACT_BLOCKS];
 #endif
     __local sgrow_scratch scratch;
-    const uint32_t first_row = NUM_ROWS * (get_group_id(0) + get_num_groups(0) * get_group_id(2));
+    const uint32_t first_row = NUM_ROWS * get_group_id(0);
     if (first_row >= params.stride_d) {
         return;
     }
@@ -735,7 +772,7 @@ __kernel void mul_mat_id_vec_sgrow_iqk(MMVECID_KERNEL_ARGS) {
     __local sgrow_act_block act_share[SGROW_ACT_BLOCKS];
 #endif
     __local sgrow_scratch scratch;
-    const uint32_t first_row = NUM_ROWS * (get_group_id(0) + get_num_groups(0) * get_group_id(2));
+    const uint32_t first_row = NUM_ROWS * get_group_id(0);
     if (first_row >= params.stride_d) {
         return;
     }
@@ -766,7 +803,7 @@ __attribute__((intel_reqd_sub_group_size(SGROW_SUBGROUP_SIZE)))
 __kernel void mul_mat_vec_sgrow_iqk(MMVEC_KERNEL_ARGS) {
     __local iqk_lut lut[IQK_LUT_SIZE];
     __local sgrow_scratch scratch;
-    const uint32_t first_row = NUM_ROWS * (get_group_id(0) + get_num_groups(0) * get_group_id(2));
+    const uint32_t first_row = NUM_ROWS * get_group_id(0);
     if (first_row >= params.stride_d) {
         return;
     }
