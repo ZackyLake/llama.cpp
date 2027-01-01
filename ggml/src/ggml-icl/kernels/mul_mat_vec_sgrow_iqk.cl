@@ -667,7 +667,12 @@ static inline void compute_outputs(const __global A_TYPE * weights, const __glob
         const uint32_t num_slices = min((uint32_t)SGROW_ACT_BLOCKS, (params.ncols - chunk_col + QUANT_K - 1u) / QUANT_K);
         if (num_slices == SGROW_ACT_BLOCKS) {
             intel_work_group_barrier_arrive(CLK_LOCAL_MEM_FENCE);
-            OPENCL_UNROLL for (uint32_t slice = 0; slice < SGROW_ACT_BLOCKS; ++slice) {
+# if defined(DATA_A_IQ1_KT) && defined(MUL_MAT_ID_DUAL)
+#   pragma unroll 4
+# else
+            OPENCL_UNROLL
+# endif
+            for (uint32_t slice = 0; slice < SGROW_ACT_BLOCKS; ++slice) {
                 sgrow_iter(weights, act_share + slice, slice == 0, params, lut, temp, first_row, chunk_col + slice * QUANT_K, a_offset);
             }
         } else {

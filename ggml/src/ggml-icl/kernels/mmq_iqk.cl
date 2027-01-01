@@ -472,10 +472,6 @@ static inline void prepare_a_k32x2_iter_shifted(const __global A_TYPE * weights,
 #endif
 
 #if defined(DATA_A_IQK_ROW)
-static inline uint8_t iqks_load_u8(const __global A_TYPE * weights, uint32_t offset) {
-    return ((const __global uint8_t *) weights)[offset];
-}
-
 static inline uint16_t iqks_load_u16(const __global A_TYPE * weights, uint32_t offset) {
     OPENCL_ASSUME((offset & 1u) == 0u);
     return ((const __global uint16_t *) weights)[offset / 2u];
@@ -499,103 +495,245 @@ static inline float iqks_row_scale(const __global A_TYPE * weights, uint32_t row
 }
 
 #if defined(DATA_A_IQ1_KT) || defined(DATA_A_IQ2_KT) || defined(DATA_A_IQ3_KT) || defined(DATA_A_IQ4_KT)
-static inline int8_t iqkt_next(uint32_t * state) {
-    *state *= 0xCBAC1FEDu;
-    const uint32_t value = *state & 0x3F3F3F3Fu;
-    return (int8_t)(dot_4x8packed_ss_int(value, 0x01010101u) + (-126));
-}
+static __constant uint8 iqkt_steps_const = (uint8)(
+    0xCBAC1FEDu, 0xC8734169u, 0xBD2B4535u, 0xE50C7D11u,
+    0x1220D7BDu, 0x94839CF9u, 0x58267985u, 0x60B19B21u);
 
-static inline int32_t iqkt_value4(const __global A_TYPE * weights, uint32_t block_offset, uint8_t element) {
-    const uint8_t group8 = (uint8_t)(element / 8u);
-    const uint8_t pos8 = (uint8_t)(element % 8u);
-    const uint8_t ib32 = (uint8_t)(element / 32u);
-    uint32_t state;
-
-#if defined(DATA_A_IQ1_KT)
-    const uint8_t sh = iqks_load_u8(weights, block_offset + ib32);
-    const uint8_t x = iqks_load_u8(weights, block_offset + 8 + group8);
-    const uint8_t y_ = iqks_load_u8(weights, block_offset + 40 + group8 % 16);
-    const uint8_t y = (bool)(element & 128u) ? y_ >> 4u : y_ & (uint8_t)(0x0F);
-    const bool z = (bool)(sh & ((uint8_t)(1) << (4 + group8 % 4)));
-    state = as_ushort((uchar2)(x, y)) | (uint16_t)(z ? 0x2000u : 0x1000u);
-#elif defined(DATA_A_IQ2_KT) || defined(DATA_A_IQ3_KT)
-    state = (uint32_t)(iqks_load_u16(weights, block_offset + 4 + 2 * group8)) + 4096;
+static inline uint16 get_iqkt_steps8(void) {
+    uint lane_steps;
+#if defined(INTEL_IP_VERSION) && 0
+    __asm__("{\n"
+            ".decl lo v_type=G type=ud num_elts=8 align=dword alias=<%0, 0>\n"
+            ".decl hi v_type=G type=ud num_elts=8 align=dword alias=<%0, 32>\n"
+            "mov (M1, 8) lo(0,0)<1> %1(0,0)<0;8,1>\n"
+            "shl (M1, 8) hi(0,0)<1> %1(0,0)<0;8,1> 0xC:ud\n"
+            "}\n"
+            : "=rw"(lane_steps)
+            : "rw.u"(iqkt_steps_const));
 #else
-    const uint32_t header = iqks_load_u32(weights, block_offset + 4 * ib32);
-    //const uchar seed_index = (ushort)(2 * group8 + pos8 / 4u);
-    const uint16_t seed_index = (uint16_t)(bitfieldExtract((uint32_t)(element), 2, 1)) + ((element >> 2) & (uint8_t)(0x3e));
-    const uint8_t x = iqks_load_u8(weights, block_offset + 32 + seed_index);
-    const uint8_t y_ = iqks_load_u8(weights, block_offset + 96 + (seed_index % 32u));
-    const uint8_t y = test_bit_to_get_high4(element, 7, y_);
-    // const uchar z = (uchar)((header >> (8 + 3 * (seed_index % 8))) & 7);
-    const uint32_t z = bitfieldExtract(header, 8 + 3 * (seed_index % (uint16_t)(8)), 3);
-    // const bool w = (bool)(header & 1u);
-    const uint32_t high = z + test_bit_to_get_bit(header, 0, 3) + 1u;
-    state = as_ushort((uchar2)(x, y)) | ((uint32_t)(high) << 12u);
+    const uint32_t lane_id = (uint32_t)(get_sub_group_local_id());
+    lane_steps = iqkt_steps_const[lane_id % 8u] << (lane_id < 8u ? 0u : 12u);
 #endif
 
-    const uint8_t count =
-#if defined(DATA_A_IQ4_KT)
-        (uint8_t)(pos8 % 4);
-#else
-        pos8;
-#endif
-
-    OPENCL_UNROLL for (uint8_t j = (uint8_t)(0); j < count; ++j) {
-        iqkt_next(&state);
+    uint16 steps;
+    OPENCL_UNROLL for (uint32_t lane = 0; lane < 16u; ++lane) {
+        steps[lane] = sub_group_broadcast(lane_steps, lane);
     }
-
-    char4 values;
-    values.x = iqkt_next(&state);
-    values.y = iqkt_next(&state);
-    values.z = iqkt_next(&state);
-    values.w = iqkt_next(&state);
-
-#if defined(DATA_A_IQ3_KT)
-    const uchar4 signs = as_uchar4((iqks_load_u32(weights, block_offset + 68 + element % 32) >> ib32) & 0x01010101u);
-    const char4 desired_sign = -convert_char4(signs);
-    const char4 sign_mask = (values >> (int8_t)(7)) ^ desired_sign;
-    values = (values ^ sign_mask) - sign_mask;
-#endif
-    return as_uint(values);
+    return steps;
 }
 
-static inline int4 iqkt_unpack16(const __global A_TYPE * weights, uint32_t block_byte_offset, uint32_t element) {
-    return (int4)(iqkt_value4(weights, block_byte_offset, (uint8_t)(element)),
-                   iqkt_value4(weights, block_byte_offset, (uint8_t)(element + 4u)),
-                   iqkt_value4(weights, block_byte_offset, (uint8_t)(element + 8u)),
-                   iqkt_value4(weights, block_byte_offset, (uint8_t)(element + 12u)));
-}
-
-static inline int8_t iqkt_scale_i8(const __global A_TYPE * weights, __local iqk_lut * lut, uint32_t block_byte_offset, uint32_t ib32) {
-#if defined(DATA_A_IQ1_KT)
-    const uint8_t scale = iqks_load_u8(weights, block_byte_offset + ib32) & (uint8_t)(0x0F);
-    return (int8_t)(lut[scale]);
-#elif defined(DATA_A_IQ2_KT)
-    const uint8_t scale_packed = iqks_load_u8(weights, block_byte_offset + (ib32 & 3u));
-    const uint8_t scale = (scale_packed >> (4u * (ib32 >> 2u))) & (uint8_t)(0x0F);
-    return (int8_t)(lut[scale]);
-#elif defined(DATA_A_IQ3_KT)
-    const uint8_t scale_packed = iqks_load_u8(weights, block_byte_offset + (ib32 & 3u));
-    return (int8_t)((scale_packed >> (4u * (ib32 >> 2u))) & (uint8_t)(0x0F));
+static inline int32_t iqkt_pack4(uint4 states) {
+    const uint4 values = states & 0x3F3F3F3Fu;
+    const int4 sums = (int4)(dot_acc_sat_4x8packed_ss_int(values.x, 0x01010101u, -126),
+                             dot_acc_sat_4x8packed_ss_int(values.y, 0x01010101u, -126),
+                             dot_acc_sat_4x8packed_ss_int(values.z, 0x01010101u, -126),
+                             dot_acc_sat_4x8packed_ss_int(values.w, 0x01010101u, -126));
+#if defined(INTEL_IP_VERSION)
+    int32_t packed;
+    __asm__("{\n"
+        ".decl packed_ub v_type=G type=ub num_elts=64 align=GRF alias=<%0, 0>\n"
+        ".decl sum0_uw v_type=G type=uw num_elts=32 align=GRF alias=<%1, 0>\n"
+        ".decl sum1_ub v_type=G type=ub num_elts=64 align=GRF alias=<%2, 0>\n"
+        ".decl sum2_uw v_type=G type=uw num_elts=32 align=GRF alias=<%3, 0>\n"
+        ".decl sum3_ub v_type=G type=ub num_elts=64 align=GRF alias=<%4, 0>\n"
+        PREPARE_MAD_COMBINE()
+        PREPARE_MAD_SHL16()
+        "mad (M1, 16) %0(0,0)<1> sum2_uw(0,0)<2;1,0> " MAD_SHL16_ARG " sum0_uw(0,0)<2;1,0>\n"
+        "mov (M1, 16) packed_ub(0,1)<4> sum1_ub(0,0)<4;1,0>\n"
+        "mov (M1, 16) packed_ub(0,3)<4> sum3_ub(0,0)<4;1,0>\n"
+        "}\n"
+        : "=rw"(packed)
+        : "rw"(sums.x), "rw"(sums.y), "rw"(sums.z), "rw"(sums.w));
+    return packed;
 #else
-    return (int8_t)((int32_t)(iqks_load_u8(weights, block_byte_offset + (ib32 << 2u)) >> 1u) - 64);
+    return as_int(convert_char4(sums));
 #endif
 }
+
+#if defined(INTEL_IP_VERSION)
+static inline int32_t iqkt_pack_seed(uint32_t seed, uint4 steps, uint4 steps_shifted) {
+    uint4 states;
+    __asm__("{\n"
+            ".decl step0 v_type=G type=ud num_elts=1 align=dword alias=<%5, 0>\n"
+            ".decl step1 v_type=G type=ud num_elts=1 align=dword alias=<%5, 4>\n"
+            ".decl step2 v_type=G type=ud num_elts=1 align=dword alias=<%5, 8>\n"
+            ".decl step3 v_type=G type=ud num_elts=1 align=dword alias=<%5, 12>\n"
+            ".decl shifted0 v_type=G type=ud num_elts=1 align=dword alias=<%6, 0>\n"
+            ".decl shifted1 v_type=G type=ud num_elts=1 align=dword alias=<%6, 4>\n"
+            ".decl shifted2 v_type=G type=ud num_elts=1 align=dword alias=<%6, 8>\n"
+            ".decl shifted3 v_type=G type=ud num_elts=1 align=dword alias=<%6, 12>\n"
+            ".decl seed_uw v_type=G type=uw num_elts=32 align=GRF alias=<%4, 0>\n"
+            "mad (M1, 16) %0(0,0)<1> seed_uw(0,0)<2;1,0> step0(0,0)<0;1,0> shifted0(0,0)<0;1,0>\n"
+            "mad (M1, 16) %1(0,0)<1> seed_uw(0,0)<2;1,0> step1(0,0)<0;1,0> shifted1(0,0)<0;1,0>\n"
+            "mad (M1, 16) %2(0,0)<1> seed_uw(0,0)<2;1,0> step2(0,0)<0;1,0> shifted2(0,0)<0;1,0>\n"
+            "mad (M1, 16) %3(0,0)<1> seed_uw(0,0)<2;1,0> step3(0,0)<0;1,0> shifted3(0,0)<0;1,0>\n"
+            "}\n"
+            : "=rw"(states.x), "=rw"(states.y), "=rw"(states.z), "=rw"(states.w)
+            : "rw"(seed), "rw.u"(steps), "rw.u"(steps_shifted));
+    return iqkt_pack4(states);
+}
+#endif
+
+static inline int8_t iq1kt_unpack32(__local iqk_lut * lut, uint16_t header, uint32_t low_packed, uint32_t high_packed, bool swap_halves, int4 qs_a[2]) {
+    const uchar4 low = as_uchar4(low_packed);
+    const uchar4 high = as_uchar4(high_packed & 0x0F0F0F0Fu);
+    const ushort seeds_x = as_ushort((uchar2)(low.x, high.x)) | ((uint16_t)(0x1000) << ((header >> 4u) & (uint16_t)(1)));
+    const ushort seeds_y = as_ushort((uchar2)(low.y, high.y)) | ((uint16_t)(0x1000) << ((header >> 5u) & (uint16_t)(1)));
+    const ushort seeds_z = as_ushort((uchar2)(low.z, high.z)) | ((uint16_t)(0x1000) << ((header >> 6u) & (uint16_t)(1)));
+    const ushort seeds_w = as_ushort((uchar2)(low.w, high.w)) | ((uint16_t)(0x1000) << ((header >> 7u) & (uint16_t)(1)));
+    const ushort seeds0 = swap_halves ? seeds_z : seeds_x;
+    const ushort seeds1 = swap_halves ? seeds_w : seeds_y;
+    const ushort seeds2 = swap_halves ? seeds_x : seeds_z;
+    const ushort seeds3 = swap_halves ? seeds_y : seeds_w;
+    const uint16 steps = get_iqkt_steps8();
+    const uint4 steps_lo = steps.s0123;
+    const uint4 steps_hi = steps.s4567;
+    qs_a[0] = (int4)(iqkt_pack4(seeds0 * steps_lo), iqkt_pack4(seeds0 * steps_hi),
+                     iqkt_pack4(seeds1 * steps_lo), iqkt_pack4(seeds1 * steps_hi));
+    qs_a[1] = (int4)(iqkt_pack4(seeds2 * steps_lo), iqkt_pack4(seeds2 * steps_hi),
+                     iqkt_pack4(seeds3 * steps_lo), iqkt_pack4(seeds3 * steps_hi));
+    return (int8_t)(lut[header & (uint16_t)(15)]);
+}
+
+static inline int2 iq23kt_pack_seed_u16v2(uint32_t packed_seeds, uint4 steps, uint4 steps_shifted) {
+#if defined(INTEL_IP_VERSION)
+    return (int2)(iqkt_pack_seed(packed_seeds, steps, steps_shifted),
+                  iqkt_pack_seed(packed_seeds >> 16u, steps, steps_shifted));
+#else
+    const ushort2 seeds = as_ushort2(packed_seeds);
+    return (int2)(iqkt_pack4(seeds.x * steps + steps_shifted),
+                  iqkt_pack4(seeds.y * steps + steps_shifted));
+#endif
+}
+
+static inline int4 iq23kt_unpack16(uint32_t packed_seeds) {
+    const uint16 steps = get_iqkt_steps8();
+    const uint4 steps_lo = steps.s0123;
+    const uint4 steps_hi = steps.s4567;
+    const uint4 shifted_lo = steps.s89ab;
+    const uint4 shifted_hi = steps.scdef;
+    const int2 packed_lo = iq23kt_pack_seed_u16v2(packed_seeds, steps_lo, shifted_lo);
+    const int2 packed_hi = iq23kt_pack_seed_u16v2(packed_seeds, steps_hi, shifted_hi);
+    return (int4)(packed_lo.x, packed_hi.x, packed_lo.y, packed_hi.y);
+}
+
+static inline int32_t iq3kt_apply_signs(int32_t packed, uint32_t signs) {
+    const uint32_t values = as_uint(packed);
+    const uint32_t flip = ((values >> 7u) ^ signs) & 0x01010101u;
+    const uint32_t mask = flip * 0x7fu;
+    const uint32_t biased = (values | 0x80808080u) ^ mask;
+    return as_int((biased - mask) ^ (~values & 0x80808080u));
+}
+
+static inline int4 iq3kt_unpack16_signed(uint32_t packed_seeds, uint4 signs) {
+    const int4 values = iq23kt_unpack16(packed_seeds);
+    return (int4)(iq3kt_apply_signs(values.x, signs.x), iq3kt_apply_signs(values.y, signs.y),
+                  iq3kt_apply_signs(values.z, signs.z), iq3kt_apply_signs(values.w, signs.w));
+}
+
+static inline int32_t iq4kt_pack_seed(ushort seed, uint4 steps, uint4 steps_shifted) {
+#if defined(INTEL_IP_VERSION)
+    return iqkt_pack_seed((uint32_t)seed, steps, steps_shifted);
+#else
+    return iqkt_pack4(seed * steps + steps_shifted);
+#endif
+}
+
+static inline int4 iq4kt_unpack16(uint32_t low_packed, uint32_t high_packed, uint16_t extra, uint32_t seed_bias) {
+    const uint32_t extra_pairs = ((uint32_t)extra | ((uint32_t)extra << 10u)) & 0x003F003Fu;
+    const uint32_t extra_bytes = ((extra_pairs << 4u) | (extra_pairs << 9u)) & 0x70707070u;
+    const uchar4 low = as_uchar4(low_packed);
+    const uchar4 high = as_uchar4((high_packed & 0x0F0F0F0Fu) | extra_bytes | seed_bias);
+    const ushort seed_x = as_ushort((uchar2)(low.x, high.x));
+    const ushort seed_y = as_ushort((uchar2)(low.y, high.y));
+    const ushort seed_z = as_ushort((uchar2)(low.z, high.z));
+    const ushort seed_w = as_ushort((uchar2)(low.w, high.w));
+    const uint16 steps = get_iqkt_steps8();
+    return (int4)(iq4kt_pack_seed(seed_x, steps.s0123, steps.s89ab),
+                  iq4kt_pack_seed(seed_y, steps.s0123, steps.s89ab),
+                  iq4kt_pack_seed(seed_z, steps.s0123, steps.s89ab),
+                  iq4kt_pack_seed(seed_w, steps.s0123, steps.s89ab));
+}
+
+static inline int8_t iq4kt_unpack32(uint32_t header, uint2 low, uint2 high, bool swap_halves, int4 qs_a[2]) {
+    const uint16_t seed_bit = (uint16_t)(header) & (uint16_t)(1);
+    const uint32_t seed_bias = seed_bit * 0x80808080u;
+    const int4 values0 = iq4kt_unpack16(low.x, high.x, (uint16_t)(header >> 8u), seed_bias);
+    const int4 values1 = iq4kt_unpack16(low.y, high.y, (uint16_t)(header >> 20u), seed_bias);
+    qs_a[0] = swap_halves ? values1 : values0;
+    qs_a[1] = swap_halves ? values0 : values1;
+    return (int8_t)((int16_t)(((uint16_t)(header) >> 1u) & (uint16_t)(127)) - (int16_t)(64));
+}
+
+#if defined(DATA_A_IQ1_KT)
+static inline char4 iqkt_unpack64(const __global A_TYPE * weights, __local iqk_lut * lut, uint32_t block_byte_offset, uint32_t block_base, bool swap_blocks, bool swap_halves, int4 qs_a[4]) {
+    const __global uint32_t * block = weights + (block_byte_offset >> 2u);
+    const uint16_t header_pair = iqks_load_u16(weights, block_byte_offset + block_base);
+    const uint2 low_raw = vload2(0, block + 2u + block_base);
+    const uint2 high_raw = vload2(0, block + 10u + (block_base & 3u)) >> (block_base & 4u);
+    const ushort2 headers_raw = (ushort2)(header_pair & (uint16_t)(0xff), header_pair >> (uint16_t)(8));
+    const ushort2 headers = swap_blocks ? headers_raw.yx : headers_raw;
+    const uint2 low = swap_blocks ? low_raw.yx : low_raw;
+    const uint2 high = swap_blocks ? high_raw.yx : high_raw;
+    const int8_t scale0 = iq1kt_unpack32(lut, headers.x, low.x, high.x, swap_halves, qs_a);
+    const int8_t scale1 = iq1kt_unpack32(lut, headers.y, low.y, high.y, swap_halves, qs_a + 2);
+    const char4 scales = (char4)(scale0, scale0, scale1, scale1);
+    return swap_blocks ? scales.zwxy : scales;
+}
+#elif defined(DATA_A_IQ2_KT) || defined(DATA_A_IQ3_KT)
+static inline char4 iqkt_unpack64(const __global A_TYPE * weights, __local iqk_lut * lut, uint32_t block_byte_offset, uint32_t block_base, bool swap_blocks, bool swap_halves, int4 qs_a[4]) {
+    const __global uint32_t * block = weights + (block_byte_offset >> 2u);
+    const uint4 seeds_raw = vload4(0, block + 1u + 2u * block_base);
+    const uint4 seeds_blocks = swap_blocks ? seeds_raw.zwxy : seeds_raw;
+    const uint4 seeds = swap_halves ? seeds_blocks.yxwz : seeds_blocks;
+#if defined(DATA_A_IQ3_KT)
+    const uint8 signs = vload8(0, block + 17u);
+    const uint4 signs_lo = swap_halves ? signs.s4567 : signs.s0123;
+    const uint4 signs_hi = swap_halves ? signs.s0123 : signs.s4567;
+    const uint32_t shift0 = block_base + (uint32_t)(swap_blocks);
+    const uint32_t shift1 = block_base + (uint32_t)(!swap_blocks);
+    qs_a[0] = iq3kt_unpack16_signed(seeds.x, signs_lo >> shift0);
+    qs_a[1] = iq3kt_unpack16_signed(seeds.y, signs_hi >> shift0);
+    qs_a[2] = iq3kt_unpack16_signed(seeds.z, signs_lo >> shift1);
+    qs_a[3] = iq3kt_unpack16_signed(seeds.w, signs_hi >> shift1);
+#else
+    qs_a[0] = iq23kt_unpack16(seeds.x);
+    qs_a[1] = iq23kt_unpack16(seeds.y);
+    qs_a[2] = iq23kt_unpack16(seeds.z);
+    qs_a[3] = iq23kt_unpack16(seeds.w);
+#endif
+    const uint16_t scales = iqks_load_u16(weights, block_byte_offset + (block_base & 2u)) >> (block_base & 4u);
+    const uint16_t nibble0 = scales & (uint16_t)(0x0f);
+    const uint16_t nibble1 = (scales >> 8u) & (uint16_t)(0x0f);
+#if defined(DATA_A_IQ2_KT)
+    const int8_t scale0 = (int8_t)(lut[nibble0]);
+    const int8_t scale1 = (int8_t)(lut[nibble1]);
+#else
+    const int8_t scale0 = (int8_t)(nibble0);
+    const int8_t scale1 = (int8_t)(nibble1);
+#endif
+    return (char4)(scale0, scale0, scale1, scale1);
+}
+#elif defined(DATA_A_IQ4_KT)
+static inline char4 iqkt_unpack64(const __global A_TYPE * weights, __local iqk_lut * lut, uint32_t block_byte_offset, uint32_t block_base, bool swap_blocks, bool swap_halves, int4 qs_a[4]) {
+    const __global uint32_t * block = weights + (block_byte_offset >> 2u);
+    const uint2 headers_raw = vload2(0, block + block_base);
+    const uint4 low_raw = vload4(0, block + 8u + 2u * block_base);
+    const uint4 high_raw = vload4(0, block + 24u + 2u * (block_base & 3u)) >> (block_base & 4u);
+    const uint2 headers = swap_blocks ? headers_raw.yx : headers_raw;
+    const uint4 low = swap_blocks ? low_raw.zwxy : low_raw;
+    const uint4 high = swap_blocks ? high_raw.zwxy : high_raw;
+    const int8_t scale0 = iq4kt_unpack32(headers.x, low.xy, high.xy, swap_halves, qs_a);
+    const int8_t scale1 = iq4kt_unpack32(headers.y, low.zw, high.zw, swap_halves, qs_a + 2);
+    const char4 scales = (char4)(scale0, scale0, scale1, scale1);
+    return swap_blocks ? scales.zwxy : scales;
+}
+#endif
 
 static inline void rm_prepare_a_k32x2_iter(const __global A_TYPE * weights, __local iqk_lut * lut, uint32_t block_byte_offset, int4 qs_a[4], char4 * a_scales) {
     const uint16_t subid = (uint16_t)(get_sub_group_local_id()) >> 2u;
-    const uint32_t block0 = (uint32_t)(subid) << 1u;
-    const uint32_t block1 = block0 + 1u;
-
-    qs_a[0] = iqkt_unpack16(weights, block_byte_offset, block0 << 5u);
-    qs_a[1] = iqkt_unpack16(weights, block_byte_offset, (block0 << 5u) + 16u);
-    qs_a[2] = iqkt_unpack16(weights, block_byte_offset, block1 << 5u);
-    qs_a[3] = iqkt_unpack16(weights, block_byte_offset, (block1 << 5u) + 16u);
-
-    const int8_t scale0 = iqkt_scale_i8(weights, lut, block_byte_offset, block0);
-    const int8_t scale1 = iqkt_scale_i8(weights, lut, block_byte_offset, block1);
-    *a_scales = (char4)(scale0, scale0, scale1, scale1);
+    const uint32_t block_base = (uint32_t)(subid) << 1u;
+    *a_scales = iqkt_unpack64(weights, lut, block_byte_offset, block_base, false, false, qs_a);
 }
 
 static inline void rm_prepare_a_k32x2_iter_shifted(const __global A_TYPE * weights, __local iqk_lut * lut, uint32_t block_byte_offset, int4 qs_a[4], char4 * a_scales) {
@@ -603,19 +741,9 @@ static inline void rm_prepare_a_k32x2_iter_shifted(const __global A_TYPE * weigh
     const uint16_t row = laneid & (uint16_t)(3);
     const uint16_t subid = laneid >> (uint16_t)(2);
     const uint32_t block_base = (uint32_t)(subid) << 1u;
-    const uint32_t block0 = block_base + (((uint32_t)(row) & 2u) >> 1u);
-    const uint32_t block1 = block_base + ((((uint32_t)(row) ^ 2u) & 2u) >> 1u);
-    const uint32_t half0 = ((uint32_t)(row) & 1u) << 4u;
-    const uint32_t half1 = (((uint32_t)(row) ^ 1u) & 1u) << 4u;
-
-    qs_a[0] = iqkt_unpack16(weights, block_byte_offset, (block0 << 5u) + half0);
-    qs_a[1] = iqkt_unpack16(weights, block_byte_offset, (block0 << 5u) + half1);
-    qs_a[2] = iqkt_unpack16(weights, block_byte_offset, (block1 << 5u) + half0);
-    qs_a[3] = iqkt_unpack16(weights, block_byte_offset, (block1 << 5u) + half1);
-
-    const int8_t scale0 = iqkt_scale_i8(weights, lut, block_byte_offset, block_base);
-    const int8_t scale1 = iqkt_scale_i8(weights, lut, block_byte_offset, block_base + 1u);
-    *a_scales = (char4)(scale0, scale0, scale1, scale1);
+    const bool swap_blocks = (bool)(row & (uint16_t)(2));
+    const bool swap_halves = (bool)(row & (uint16_t)(1));
+    *a_scales = iqkt_unpack64(weights, lut, block_byte_offset, block_base, swap_blocks, swap_halves, qs_a);
 }
 #define SG_A_SHAPE_32x2
 #endif
