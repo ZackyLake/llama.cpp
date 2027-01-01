@@ -388,12 +388,21 @@ struct ggml_icl_graph_memory;
 struct ggml_icl_device_instance;
 struct ggml_icl_quantize_task;
 
+struct ggml_icl_activation {
+    const ggml_tensor * tensor;
+    size_t version;
+    const ggml_icl_quantize_task * quantized = nullptr;
+};
+
 struct ggml_icl_task {
     struct quantize_request {
-        const ggml_tensor * tensor;
+        ggml_icl_activation * activation;
         ggml_type type;
         bool required;
+        bool nofuse = false;
     };
+
+    static constexpr int first_task_error = 256;
 
     enum class task_type {
         Quantize,
@@ -403,20 +412,24 @@ struct ggml_icl_task {
         Glu,
         Clamp,
         MoeGateUp,
+        MoeDownSum,
     };
 
     virtual ~ggml_icl_task() = default;
     virtual std::optional<int> configure(ggml_icl_device_instance &) { return std::nullopt; }
-    virtual std::vector<quantize_request> query_inputs_quantize() const { return {}; }
+    virtual std::vector<quantize_request> query_inputs_quantize() { return {}; }
+    virtual std::vector<const ggml_tensor *> inputs() const = 0;
+    virtual const ggml_tensor * written_output() const { return output; }
     virtual void compile_kernel(ggml_icl_device_instance & device) = 0;
-    virtual void prepare(ggml_icl_graph_memory & memory) = 0;
+    virtual void prepare(ggml_icl_graph_memory & memory);
     virtual void submit(ggml_icl_graph_memory & memory) = 0;
     virtual bool try_fuse_output_quantize(std::unique_ptr<ggml_icl_quantize_task> &, ggml_type) { return false; }
 
     const char * const name;
     const ggml_tensor * output;
     const task_type type;
-    std::multimap<std::string_view, const ggml_icl_task *> dependencies;
+    int output_index = -1;
+    std::vector<const ggml_icl_task *> dependencies;
     ocl_event first_evt { nullptr, clReleaseEvent };
     ocl_event evt { nullptr, clReleaseEvent };
 
@@ -803,6 +816,15 @@ static const char * ggml_icl_input_options(ggml_type type) {
     }
 }
 
+static const char * ggml_icl_activation_type(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F32:  return "fp32";
+        case GGML_TYPE_F16:  return "fp16";
+        case GGML_TYPE_BF16: return "bf16";
+        default: return nullptr;
+    }
+}
+
 static std::optional<uint32_t> ggml_icl_get_env_uint(const char * name) {
     const char * const value = std::getenv(name);
     if (!value) {
@@ -818,6 +840,8 @@ static std::optional<uint32_t> ggml_icl_get_env_uint(const char * name) {
     return result;
 }
 
+static constexpr size_t ggml_icl_sgrow_k = 256;
+
 static bool ggml_icl_matmul_supported(const ggml_tensor * op) {
     if (!op || (op->op != GGML_OP_MUL_MAT && op->op != GGML_OP_MUL_MAT_ID)) {
         return false;
@@ -826,7 +850,7 @@ static bool ggml_icl_matmul_supported(const ggml_tensor * op) {
     const ggml_tensor * weights = op->src[0];
     const ggml_tensor * input = op->src[1];
     if (!weights || !input || !ggml_icl_matmul_define(weights->type) ||
-            !ggml_icl_input_options(input->type) || op->type != GGML_TYPE_F32) {
+            !ggml_icl_activation_type(input->type) || op->type != GGML_TYPE_F32) {
         return false;
     }
 
@@ -835,7 +859,7 @@ static bool ggml_icl_matmul_supported(const ggml_tensor * op) {
             !ggml_is_contiguous(weights) || input->nb[0] != input_size || !ggml_is_contiguous(op) ||
             input->view_offs % input_size != 0 || input->nb[1] % input_size != 0 ||
             input->nb[2] % input_size != 0 || input->nb[3] % input_size != 0 ||
-            input->ne[0] % ggml_icl_q8_1_x4_values != 0 ||
+            input->ne[0] % ggml_icl_sgrow_k != 0 ||
             weights->ne[0] != input->ne[0] || op->ne[0] != weights->ne[1]) {
         return false;
     }
@@ -1031,6 +1055,19 @@ private:
     ggml_icl_buffer_arg acquire_tensor(const ggml_tensor * tensor);
 };
 
+void ggml_icl_task::prepare(ggml_icl_graph_memory & memory) {
+    for (const auto * input : inputs()) {
+        memory.prepare_binding(input);
+    }
+    for (const auto & request : query_inputs_quantize()) {
+        if (!request.activation->quantized) {
+            GGML_ASSERT(!request.required);
+            memory.prepare_binding(request.activation->tensor);
+        }
+    }
+    memory.prepare_binding(written_output(), true);
+}
+
 struct ggml_icl_dispatch {
     ggml_icl_graph_memory & memory;
     ggml_icl_task & task;
@@ -1040,9 +1077,9 @@ struct ggml_icl_dispatch {
     ggml_icl_dispatch(ggml_icl_graph_memory & memory, ggml_icl_task & task, cl_kernel kernel) :
         memory(memory), task(task), kernel(kernel) {
         GGML_ASSERT(kernel);
-        for (const auto & dep : task.dependencies) {
-            GGML_ASSERT(dep.second->evt);
-            wait_for(dep.second->evt.get());
+        for (const auto * dep : task.dependencies) {
+            GGML_ASSERT(dep->evt);
+            wait_for(dep->evt.get());
         }
     }
 
@@ -1135,6 +1172,7 @@ static std::array<cl_ulong, 4> ggml_icl_elementwise_layout(const ggml_tensor * t
 
 struct ggml_icl_quantize_task final : ggml_icl_task {
     const ggml_tensor * input;
+    const ggml_icl_task * producer = this;
     std::unique_ptr<ggml_icl_buffer> packed;
     ocl_kernel kernel { nullptr, clReleaseKernel };
 
@@ -1153,9 +1191,11 @@ struct ggml_icl_quantize_task final : ggml_icl_task {
             rows * blocks_per_row * sizeof(block_q8_1_x4));
     }
 
+    std::vector<const ggml_tensor *> inputs() const override { return { input }; }
+
     void prepare(ggml_icl_graph_memory & memory) override {
         allocate_packed(memory);
-        memory.prepare_binding(input);
+        ggml_icl_task::prepare(memory);
     }
 
     void submit(ggml_icl_graph_memory & memory) override {
@@ -1174,7 +1214,9 @@ struct ggml_icl_quantize_task final : ggml_icl_task {
     }
 };
 
-// work group layout of the sgrow mulmat kernels
+struct ggml_icl_mulmat_task;
+struct ggml_icl_glu_task;
+
 struct sgrow_kernel {
     static constexpr size_t sgsize = 16;
     static constexpr size_t rows_per_group = 4;
@@ -1190,14 +1232,33 @@ struct sgrow_kernel {
     size_t k_coop = 1;
     size_t num_subgroups = 1; // per k_coop, along dim 1
     size_t act_share = 0;
+    bool support_non_quant = false;
     std::string kernel_file;
     bool noasm = false;
     bool default_ver = true;
+    ocl_kernel kernel { nullptr, clReleaseKernel };
+
+    void compile(ggml_icl_device_instance & device, const ggml_icl_mulmat_task & mulmat, bool reduce = false);
+    void submit_mm(ggml_icl_graph_memory & memory, ggml_icl_mulmat_task & mulmat) const;
+    void submit_mmid(ggml_icl_graph_memory & memory, ggml_icl_task & task, const ggml_icl_mulmat_task & mulmat) const;
+    void submit_mmid_dual(ggml_icl_graph_memory & memory, ggml_icl_task & task, const ggml_icl_mulmat_task & mulmat,
+                          const ggml_icl_glu_task & glu, const ggml_icl_mulmat_task * up) const;
+
+private:
+    struct buffer_offsets {
+        cl_ulong weights, output, fuse0, fuse1, ids, input;
+    };
+    buffer_offsets bind_buffers(ggml_icl_dispatch & dispatch, const ggml_icl_mulmat_task & mulmat) const;
+    void bind_mmid_params(ggml_icl_dispatch & dispatch, cl_uint index, const ggml_icl_mulmat_task & mulmat) const;
+    void enqueue(ggml_icl_dispatch & dispatch, size_t groups, size_t batches) const;
+
+public:
 
     sgrow_kernel() = default;
 
     // num_ids is not used for Mode::Mm
     sgrow_kernel(Mode mode, size_t ncols, size_t ne11, size_t num_ids = 0) : mode(mode), ncols(ncols), ne11(ne11) {
+        GGML_ASSERT(ncols % ggml_icl_sgrow_k == 0);
         const bool by_id = mode != Mode::Mm;
         const bool dual = mode == Mode::MmidDual;
         if (by_id) {
@@ -1236,15 +1297,16 @@ struct sgrow_kernel {
         default_ver = !ver;
     }
 
-    void configure(const ggml_icl_device_instance & device) {
+    void configure_act_share(const ggml_icl_device_instance & device, const ggml_tensor * input, const ggml_tensor * output) {
+        GGML_ASSERT(mode == Mode::MmidDual);
         act_share = 0;
         static const bool act_share_enabled = [] {
             const char * value = std::getenv("sgrowactshare");
             return !(value && (std::string_view(value) == "false" || std::string_view(value) == "0"));
         }();
         const bool act_shared_device_support = device.ip_version.has_value() && device.intel_split_work_group_barrier;
-        if (act_share_enabled && mode != Mode::Mm && default_ver && act_shared_device_support && ne11 == 1 && k_coop == 1 && mmid_exp_batch > 1) {
-            static constexpr size_t act_slice_values = 256;
+        if (act_share_enabled && default_ver && act_shared_device_support && ne11 == 1 && k_coop == 1 && mmid_exp_batch > 1) {
+            static constexpr size_t act_slice_values = ggml_icl_sgrow_k;
             static constexpr size_t act_slice_bytes = sgsize * (sizeof(cl_int4) + sizeof(cl_float));
             const auto fits = [slm_size = device.local_mem_size](size_t values) {
                 return values / act_slice_values * act_slice_bytes <= slm_size;
@@ -1258,6 +1320,8 @@ struct sgrow_kernel {
                 }
             }
         }
+        support_non_quant = act_share != 0 && ggml_icl_activation_type(input->type) &&
+                            ggml_is_contiguous(input) && !ggml_icl_overlaps(input, output);
     }
 
     std::string options(ggml_type weights_type) const {
@@ -1322,11 +1386,8 @@ struct ggml_icl_binary_task final : ggml_icl_task {
         kernel = device.get_kernel("elementwise.cl", "icl_binary", ggml_icl_input_options(output->type));
     }
 
-    void prepare(ggml_icl_graph_memory & memory) override {
-        memory.prepare_binding(output->src[0]);
-        memory.prepare_binding(output->src[1]);
-        memory.prepare_binding(output, true);
-        memory.prepare_binding(output->op == GGML_OP_ADD_ID ? output->src[2] : nullptr);
+    std::vector<const ggml_tensor *> inputs() const override {
+        return { output->src[0], output->src[1], output->op == GGML_OP_ADD_ID ? output->src[2] : nullptr };
     }
 
     void submit(ggml_icl_graph_memory & memory) override {
@@ -1356,19 +1417,14 @@ struct ggml_icl_reduceadd_task final : ggml_icl_task {
     const ggml_tensor * input;
     ocl_kernel kernel { nullptr, clReleaseKernel };
 
-    ggml_icl_reduceadd_task(const ggml_tensor * input, const ggml_tensor * output, const ggml_icl_task & producer) :
-        ggml_icl_task("reduceadd", output, ggml_icl_task::task_type::ReduceAdd), input(input) {
-        dependencies.emplace("input", &producer);
-    }
+    ggml_icl_reduceadd_task(const ggml_tensor * input, const ggml_tensor * output) :
+        ggml_icl_task("reduceadd", output, ggml_icl_task::task_type::ReduceAdd), input(input) {}
 
     void compile_kernel(ggml_icl_device_instance & device) override {
         kernel = device.get_kernel("elementwise.cl", "icl_reduceadd", ggml_icl_input_options(input->type));
     }
 
-    void prepare(ggml_icl_graph_memory & memory) override {
-        memory.prepare_binding(input);
-        memory.prepare_binding(output, true);
-    }
+    std::vector<const ggml_tensor *> inputs() const override { return { input }; }
 
     void submit(ggml_icl_graph_memory & memory) override {
         ggml_icl_dispatch dispatch(memory, *this, kernel.get());
@@ -1403,34 +1459,33 @@ struct ggml_icl_glu_task final : ggml_icl_task {
         ggml_icl_glu_task(output, ggml_get_glu_op(output), ggml_get_op_params_f32(output, 3), output->src[0], output->src[1]) {}
 
     std::optional<int> configure(ggml_icl_device_instance &) override {
-        const ggml_tensor * dst = quantized ? quantized->input : output;
         constexpr size_t lanes = 16;
         constexpr size_t elements_per_lane = 8;
-        tiled = dst->ne[0] % (lanes * elements_per_lane) == 0;
+        tiled = output->ne[0] % (lanes * elements_per_lane) == 0;
         return std::nullopt;
     }
 
     bool try_fuse_output_quantize(std::unique_ptr<ggml_icl_quantize_task> & task, ggml_type type) override {
-        if (type != GGML_TYPE_Q8_1_X4 || !tiled) {
+        if (type != GGML_TYPE_Q8_1_X4 || !tiled || quantized || task->input != output) {
             return false;
         }
+        task->producer = this;
         quantized = std::move(task);
         return true;
     }
 
     void compile_kernel(ggml_icl_device_instance & device) override {
-        const ggml_tensor * dst = quantized ? quantized->input : output;
         const char * kernel_name = quantized ? "icl_glu8x16_q8_1_x4" : tiled ? "icl_glu8x16" : "icl_glu";
-        kernel = device.get_kernel("glu.cl", kernel_name, ggml_icl_input_options(dst->type));
+        kernel = device.get_kernel("glu.cl", kernel_name, ggml_icl_input_options(output->type));
     }
 
+    std::vector<const ggml_tensor *> inputs() const override { return { gate, up }; }
+    const ggml_tensor * written_output() const override { return quantized ? nullptr : output; }
+
     void prepare(ggml_icl_graph_memory & memory) override {
-        memory.prepare_binding(gate);
-        memory.prepare_binding(up);
+        ggml_icl_task::prepare(memory);
         if (quantized) {
             quantized->allocate_packed(memory);
-        } else {
-            memory.prepare_binding(output, true);
         }
     }
 
@@ -1439,7 +1494,7 @@ struct ggml_icl_glu_task final : ggml_icl_task {
                       GGML_GLU_OP_SWIGLU_OAI == 3 && GGML_GLU_OP_GEGLU_ERF == 4 && GGML_GLU_OP_GEGLU_QUICK == 5 &&
                       GGML_GLU_OP_SWIGLU_CLAMP == 6 && GGML_GLU_OP_COUNT == 7, "ICL GLU kernel enum mismatch");
 
-        const ggml_tensor * dst = quantized ? quantized->input : output;
+        const ggml_tensor * dst = output;
         const ggml_tensor * up_tensor = up ? up : gate;
         constexpr size_t lanes = 16;
         constexpr size_t elements_per_lane = 8;
@@ -1480,10 +1535,7 @@ struct ggml_icl_clamp_task final : ggml_icl_task {
         kernel = device.get_kernel("elementwise.cl", "icl_clamp", ggml_icl_input_options(output->type));
     }
 
-    void prepare(ggml_icl_graph_memory & memory) override {
-        memory.prepare_binding(output->src[0]);
-        memory.prepare_binding(output, true);
-    }
+    std::vector<const ggml_tensor *> inputs() const override { return { output->src[0] }; }
 
     void submit(ggml_icl_graph_memory & memory) override {
         const ggml_tensor * dst = output;
@@ -1502,109 +1554,88 @@ struct ggml_icl_clamp_task final : ggml_icl_task {
 };
 
 struct ggml_icl_mulmat_task final : ggml_icl_task {
-    enum class ConfigureError : int {
-        CannotReduce = 1,
-    };
-
     const ggml_tensor * mat;
-    std::unique_ptr<ggml_icl_reduceadd_task> reduce_output;
-    const ggml_icl_quantize_task & quantized;
+    ggml_icl_activation activation;
     std::array<const ggml_tensor *, 2> fuse {};
     cl_uint fusion_flags = 0;
-    ocl_kernel kernel { nullptr, clReleaseKernel };
     sgrow_kernel sgrow;
 
-    ggml_icl_mulmat_task(const ggml_tensor * mat, const ggml_icl_quantize_task & quantized, const ggml_icl_task & producer) :
-        ggml_icl_task(mat, ggml_icl_task::task_type::MulMat), mat(mat), quantized(quantized) {
-        dependencies.emplace("input", &producer);
-    }
+    ggml_icl_mulmat_task(const ggml_tensor * mat, size_t version) :
+        ggml_icl_task(mat, task_type::MulMat), mat(mat), activation { mat->src[1], version } {}
 
-    std::optional<int> configure(ggml_icl_device_instance & device) override {
+    std::optional<int> configure(ggml_icl_device_instance &) override {
         const bool by_id = mat->op == GGML_OP_MUL_MAT_ID;
         sgrow = sgrow_kernel(by_id ? sgrow_kernel::Mode::Mmid : sgrow_kernel::Mode::Mm,
                              mat->src[0]->ne[0], mat->src[1]->ne[1], by_id ? mat->src[2]->ne[0] : 0);
-        sgrow.configure(device);
-        if (reduce_output && (!by_id || sgrow.k_coop != 1 || sgrow.mmid_exp_batch <= 1 ||
-                sgrow.mmid_exp_batch != static_cast<size_t>(mat->src[2]->ne[0]) ||
-                sgrow.mmid_exp_batch > sgrow_kernel::sgsize || sgrow.cols_per_group != 1)) {
-            return static_cast<int>(ConfigureError::CannotReduce);
+        return std::nullopt;
+    }
+
+    std::vector<quantize_request> query_inputs_quantize() override {
+        return { { &activation, GGML_TYPE_Q8_1_X4, true } };
+    }
+
+    void compile_kernel(ggml_icl_device_instance & device) override {
+        sgrow.compile(device, *this);
+    }
+
+    std::vector<const ggml_tensor *> inputs() const override {
+        const bool by_id = mat->op == GGML_OP_MUL_MAT_ID;
+        const ggml_tensor * scale = mat->src[by_id ? 3 : 2];
+        return { mat->src[0], scale ? scale : fuse[0], fuse[1], by_id ? mat->src[2] : nullptr };
+    }
+
+    void submit(ggml_icl_graph_memory & memory) override {
+        if (mat->op == GGML_OP_MUL_MAT_ID) {
+            sgrow.submit_mmid(memory, *this, *this);
+        } else {
+            sgrow.submit_mm(memory, *this);
+        }
+    }
+};
+
+struct ggml_icl_moe_down_sum_task final : ggml_icl_task {
+    enum class ConfigureError : int { KCoop = first_task_error, ExpertBatch, TooManyExperts, Columns };
+    std::unique_ptr<ggml_icl_mulmat_task> down;
+    std::unique_ptr<ggml_icl_reduceadd_task> sum;
+    sgrow_kernel sgrow;
+
+    ggml_icl_moe_down_sum_task(std::unique_ptr<ggml_icl_mulmat_task> down, std::unique_ptr<ggml_icl_reduceadd_task> sum) :
+        ggml_icl_task("moe_down_sum", sum->output, task_type::MoeDownSum), down(std::move(down)), sum(std::move(sum)) {}
+
+    std::optional<int> configure(ggml_icl_device_instance &) override {
+        const auto * mat = down->mat;
+        GGML_ASSERT(mat->op == GGML_OP_MUL_MAT_ID);
+        sgrow = sgrow_kernel(sgrow_kernel::Mode::Mmid, mat->src[0]->ne[0], mat->src[1]->ne[1], mat->src[2]->ne[0]);
+        if (sgrow.k_coop != 1) {
+            return static_cast<int>(ConfigureError::KCoop);
+        }
+        if (sgrow.mmid_exp_batch <= 1 || sgrow.mmid_exp_batch != size_t(down->mat->src[2]->ne[0])) {
+            return static_cast<int>(ConfigureError::ExpertBatch);
+        }
+        if (sgrow.mmid_exp_batch > sgrow_kernel::sgsize) {
+            return static_cast<int>(ConfigureError::TooManyExperts);
+        }
+        if (sgrow.cols_per_group != 1) {
+            return static_cast<int>(ConfigureError::Columns);
         }
         return std::nullopt;
     }
 
-    std::vector<quantize_request> query_inputs_quantize() const override {
-        return { { mat->src[1], GGML_TYPE_Q8_1_X4, true } };
+    std::vector<quantize_request> query_inputs_quantize() override {
+        return { { &down->activation, GGML_TYPE_Q8_1_X4, true } };
     }
 
-    void compile_kernel(ggml_icl_device_instance & device) override {
-        const bool by_id = mat->op == GGML_OP_MUL_MAT_ID;
-        std::string options = sgrow.options(mat->src[0]->type);
-        if (reduce_output) {
-            options += " -D MMID_REDUCE_EXPERTS=1";
-        }
-        kernel = device.get_kernel(sgrow.kernel_file, by_id ? "mul_mat_id_vec_sgrow_iqk" : "mul_mat_vec_sgrow_iqk", options);
-    }
-
-    void prepare(ggml_icl_graph_memory & memory) override {
-        const bool by_id = mat->op == GGML_OP_MUL_MAT_ID;
-        const ggml_tensor * scale = mat->src[by_id ? 3 : 2];
-        memory.prepare_binding(mat->src[0]);
-        memory.prepare_binding(output, true);
-        memory.prepare_binding(scale ? scale : fuse[0]);
-        memory.prepare_binding(fuse[1]);
-        memory.prepare_binding(by_id ? mat->src[2] : nullptr);
-    }
-
-    void submit(ggml_icl_graph_memory & memory) override {
-        const ggml_tensor * dst = output;
-        const bool by_id = mat->op == GGML_OP_MUL_MAT_ID;
-        const ggml_tensor * weights = mat->src[0];
-        const ggml_tensor * input = mat->src[1];
-        const ggml_tensor * ids = by_id ? mat->src[2] : nullptr;
-        const ggml_tensor * scale = mat->src[by_id ? 3 : 2];
-        const auto nrows = static_cast<cl_uint>(weights->ne[1]);
-        const auto ne11 = static_cast<cl_uint>(input->ne[1]);
-        const auto ne12 = static_cast<cl_uint>(input->ne[2]);
-        const auto ne02 = static_cast<cl_uint>(weights->ne[2]);
-        ggml_icl_dispatch dispatch(memory, *this, kernel.get());
-
-        const ggml_icl_mulmat_params params = ggml_icl_make_mulmat_params(
-            mat, reduce_output ? nrows : nrows * static_cast<cl_uint>(dst->ne[1]), fusion_flags);
-
-        const auto weights_offset = dispatch.buffer(0, weights);
-        dispatch.buffer(1, { quantized.packed.get(), 0 });
-        const auto output_offset = dispatch.buffer(2, dst);
-        const auto fuse0_offset = dispatch.buffer(3, scale ? scale : fuse[0]);
-        const auto fuse1_offset = dispatch.buffer(4, fuse[1]);
-        const auto ids_offset = by_id ? dispatch.buffer(5, ids) : 0;
-        const cl_uint params_index = by_id ? 6 : 5;
-        const cl_ulong offsets[] = { weights_offset, output_offset, fuse0_offset, fuse1_offset, ids_offset };
-        dispatch.arg(params_index + 1, offsets);
-
-        const size_t local[] = { sgrow_kernel::sgsize * sgrow.k_coop, sgrow.num_subgroups, 1 };
-        const size_t global[] = { nrows / sgrow_kernel::rows_per_group * local[0], by_id ? size_t(ids->ne[0]) : size_t(ggml_nrows(input)) / sgrow.cols_per_group, by_id ? size_t(ne12) : 1 };
-        if (by_id) {
-            struct {
-                ggml_icl_mulmat_params common;
-                cl_uint num_experts, ne11, nbi1;
-            } kernel_params { params, ne02, ne11, static_cast<cl_uint>(ids->nb[1] / sizeof(int32_t)) };
-            dispatch.arg(params_index, kernel_params);
-            dispatch.enqueue(3, global, local);
-        } else {
-            const struct {
-                ggml_icl_mulmat_params common;
-                cl_uint ne11, ne02, ne12, broadcast2, broadcast3;
-            } kernel_params { params, ne11, ne02, ne12, ne12 / ne02, static_cast<cl_uint>(input->ne[3] / weights->ne[3]) };
-            dispatch.arg(params_index, kernel_params);
-            dispatch.enqueue(3, global, local);
-        }
-    }
+    std::vector<const ggml_tensor *> inputs() const override { return down->inputs(); }
+    void compile_kernel(ggml_icl_device_instance & device) override { sgrow.compile(device, *down, true); }
+    void submit(ggml_icl_graph_memory & memory) override { sgrow.submit_mmid(memory, *this, *down); }
 };
 
 // GLU(MUL_MAT_ID(gate), MUL_MAT_ID(up)) with a shared input and shared ids
 struct ggml_icl_moe_gateup_task final : ggml_icl_task {
     enum class ConfigureError : int {
-        CannotFuse = 1,
+        Disabled = first_task_error,
+        KCoop,
+        WorkGroupSize,
     };
 
     // run separately if they cannot be fused, gate and up have the same fuse
@@ -1612,7 +1643,6 @@ struct ggml_icl_moe_gateup_task final : ggml_icl_task {
     std::unique_ptr<ggml_icl_mulmat_task> gate;
     std::unique_ptr<ggml_icl_mulmat_task> up;
     std::unique_ptr<ggml_icl_glu_task> glu;
-    ocl_kernel kernel { nullptr, clReleaseKernel };
     sgrow_kernel sgrow;
 
     ggml_icl_moe_gateup_task(std::unique_ptr<ggml_icl_mulmat_task> gate_task, std::unique_ptr<ggml_icl_mulmat_task> up_task,
@@ -1626,7 +1656,6 @@ struct ggml_icl_moe_gateup_task final : ggml_icl_task {
         GGML_ASSERT(gate_mat->src[0]->type == up_mat->src[0]->type && ggml_are_same_shape(gate_mat->src[0], up_mat->src[0]));
         GGML_ASSERT(gate_mat->src[0]->nb[1] == up_mat->src[0]->nb[1] && gate_mat->src[0]->nb[2] == up_mat->src[0]->nb[2]);
         GGML_ASSERT(ggml_are_same_shape(output, gate_mat) && ggml_is_contiguous(output));
-        dependencies = gate->dependencies;
     }
 
     ggml_icl_moe_gateup_task(std::unique_ptr<ggml_icl_mulmat_task> gateup_task,
@@ -1634,7 +1663,6 @@ struct ggml_icl_moe_gateup_task final : ggml_icl_task {
         ggml_icl_task("moe_gateup", glu_task->output, ggml_icl_task::task_type::MoeGateUp),
         gateup(std::move(gateup_task)), glu(std::move(glu_task)) {
         GGML_ASSERT(gateup->mat->op == GGML_OP_MUL_MAT_ID);
-        dependencies = gateup->dependencies;
     }
 
     static bool is_fusion_enabled() {
@@ -1647,91 +1675,201 @@ struct ggml_icl_moe_gateup_task final : ggml_icl_task {
 
     std::optional<int> configure(ggml_icl_device_instance & device) override {
         if (!is_fusion_enabled()) {
-            return static_cast<int>(ConfigureError::CannotFuse);
+            return static_cast<int>(ConfigureError::Disabled);
         }
 
-        const ggml_tensor * mat = gateup ? gateup->mat : gate->mat;
+        const auto * mat = primary().mat;
         sgrow = sgrow_kernel(sgrow_kernel::Mode::MmidDual, mat->src[0]->ne[0], mat->src[1]->ne[1], mat->src[2]->ne[0]);
-        sgrow.configure(device);
-        if (sgrow.k_coop != 1 || sgrow_kernel::sgsize * sgrow.num_subgroups > device.max_work_group_size) {
-            return static_cast<int>(ConfigureError::CannotFuse);
+        sgrow.configure_act_share(device, primary().activation.tensor, output);
+        if (sgrow.k_coop != 1) {
+            return static_cast<int>(ConfigureError::KCoop);
+        }
+        if (sgrow_kernel::sgsize * sgrow.num_subgroups > device.max_work_group_size) {
+            return static_cast<int>(ConfigureError::WorkGroupSize);
         }
         return std::nullopt;
     }
 
-    std::vector<quantize_request> query_inputs_quantize() const override {
-        const ggml_tensor * mat = gateup ? gateup->mat : gate->mat;
-        return { { mat->src[1], GGML_TYPE_Q8_1_X4, sgrow.act_share == 0 } };
+    ggml_icl_mulmat_task & primary() const { return gateup ? *gateup : *gate; }
+
+    std::vector<quantize_request> query_inputs_quantize() override {
+        return { { &primary().activation, GGML_TYPE_Q8_1_X4, !sgrow.support_non_quant } };
     }
 
     void compile_kernel(ggml_icl_device_instance & device) override {
-        const ggml_tensor * mat = gateup ? gateup->mat : gate->mat;
-        const std::string options = sgrow.options(mat->src[0]->type);
-        kernel = device.get_kernel(sgrow.kernel_file, "mul_mat_id_dual_vec_sgrow_iqk", options);
+        sgrow.compile(device, primary());
     }
 
-    void prepare(ggml_icl_graph_memory & memory) override {
-        const ggml_tensor * mat = gateup ? gateup->mat : gate->mat;
-        const ggml_tensor * weights1 = gateup ? mat->src[0] : up->mat->src[0];
-        const auto & fuse = gateup ? gateup->fuse : gate->fuse;
-        const ggml_tensor * scale = mat->src[3];
-        memory.prepare_binding(mat->src[0]);
-        memory.prepare_binding(weights1);
-        memory.prepare_binding(output, true);
-        memory.prepare_binding(scale ? scale : fuse[0]);
-        memory.prepare_binding(fuse[1]);
-        memory.prepare_binding(mat->src[2]);
+    std::vector<const ggml_tensor *> inputs() const override {
+        auto result = primary().inputs();
+        if (up) {
+            result.push_back(up->mat->src[0]);
+        }
+        return result;
     }
 
     void submit(ggml_icl_graph_memory & memory) override {
-        const ggml_tensor * mat = gateup ? gateup->mat : gate->mat;
-        const ggml_tensor * weights = mat->src[0];
-        const ggml_tensor * weights1 = gateup ? weights : up->mat->src[0];
-        const ggml_tensor * input = mat->src[1];
-        const ggml_tensor * ids = mat->src[2];
-        const ggml_tensor * scale = mat->src[3];
-        const auto nrows = static_cast<cl_uint>(gateup ? glu->gate->ne[0] : weights->ne[1]);
-        const auto & fuse = gateup ? gateup->fuse : gate->fuse;
-        const auto fusion_flags = gateup ? gateup->fusion_flags : gate->fusion_flags;
-        const auto ne12 = static_cast<cl_uint>(input->ne[2]);
-        ggml_icl_dispatch dispatch(memory, *this, kernel.get());
-
-        const auto weights_offset_base = dispatch.buffer(0, weights);
-        const auto weights_offset = gateup ? weights_offset_base +
-            (glu->gate->view_offs / mat->nb[0]) * weights->nb[1] : weights_offset_base;
-        const auto & quantized = gateup ? gateup->quantized : gate->quantized;
-        dispatch.buffer(1, { quantized.packed.get(), 0 });
-        const auto output_offset = dispatch.buffer(2, output);
-        const auto fuse0_offset = dispatch.buffer(3, scale ? scale : fuse[0]);
-        const auto fuse1_offset = dispatch.buffer(4, fuse[1]);
-        const auto ids_offset = dispatch.buffer(5, ids);
-        const auto weights1_offset_base = dispatch.buffer(6, weights1);
-        const auto weights1_offset = gateup ? weights1_offset_base +
-            (glu->up->view_offs / mat->nb[0]) * weights->nb[1] : weights1_offset_base;
-        const cl_ulong offsets[] = { weights_offset, output_offset, fuse0_offset, fuse1_offset, ids_offset, weights1_offset };
-        dispatch.arg(8, offsets);
-        dispatch.arg(9, static_cast<cl_uint>(glu->activation));
-        dispatch.arg(10, glu->alpha);
-        dispatch.arg(11, glu->limit);
-
-        const size_t local[] = { sgrow_kernel::sgsize * sgrow.k_coop, sgrow.num_subgroups, 1 };
-        const size_t global[] = { nrows / sgrow_kernel::rows_per_group * local[0], 2 * size_t(ids->ne[0]), size_t(ne12) };
-        auto params = ggml_icl_make_mulmat_params(mat, nrows * static_cast<cl_uint>(output->ne[1]), fusion_flags);
-        params.stride_d = nrows;
-        struct {
-            ggml_icl_mulmat_params common;
-            cl_uint num_experts, ne11, nbi1;
-        } kernel_params {
-            params,
-            static_cast<cl_uint>(weights->ne[2]), static_cast<cl_uint>(input->ne[1]),
-            static_cast<cl_uint>(ids->nb[1] / sizeof(int32_t)),
-        };
-        dispatch.arg(7, kernel_params);
-        dispatch.enqueue(3, global, local);
+        sgrow.submit_mmid_dual(memory, *this, primary(), *glu, up.get());
     }
 };
 
-static void ggml_icl_fuse_mulmat(const ggml_cgraph * graph, int & index, ggml_icl_mulmat_task & task) {
+void sgrow_kernel::compile(ggml_icl_device_instance & device, const ggml_icl_mulmat_task & mulmat, bool reduce) {
+    auto flags = options(mulmat.mat->src[0]->type);
+    if (!mulmat.activation.quantized) {
+        GGML_ASSERT(support_non_quant);
+        flags += " -D ACT_NOTQUANT_TYPE=";
+        flags += ggml_icl_activation_type(mulmat.activation.tensor->type);
+    }
+    if (reduce) {
+        flags += " -D MMID_REDUCE_EXPERTS=1";
+    }
+    const char * name = mode == Mode::MmidDual ? "mul_mat_id_dual_vec_sgrow_iqk" :
+                        mode == Mode::Mmid ? "mul_mat_id_vec_sgrow_iqk" : "mul_mat_vec_sgrow_iqk";
+    kernel = device.get_kernel(kernel_file, name, flags);
+}
+
+sgrow_kernel::buffer_offsets sgrow_kernel::bind_buffers(ggml_icl_dispatch & dispatch, const ggml_icl_mulmat_task & mulmat) const {
+    const bool by_id = mode != Mode::Mm;
+    const auto * mat = mulmat.mat;
+    const auto * scale = mat->src[by_id ? 3 : 2];
+    const auto * packed = mulmat.activation.quantized;
+    buffer_offsets offsets {};
+    offsets.weights = dispatch.buffer(0, mat->src[0]);
+    offsets.input = packed ? dispatch.buffer(1, { packed->packed.get(), 0 }) : dispatch.buffer(1, mat->src[1]);
+    offsets.output = dispatch.buffer(2, dispatch.task.output);
+    offsets.fuse0 = dispatch.buffer(3, scale ? scale : mulmat.fuse[0]);
+    offsets.fuse1 = dispatch.buffer(4, mulmat.fuse[1]);
+    if (by_id) {
+        offsets.ids = dispatch.buffer(5, mat->src[2]);
+    }
+    return offsets;
+}
+
+void sgrow_kernel::bind_mmid_params(ggml_icl_dispatch & dispatch, cl_uint index, const ggml_icl_mulmat_task & mulmat) const {
+    const auto * mat = mulmat.mat;
+    const auto & task = dispatch.task;
+    const auto nrows = static_cast<cl_uint>(task.output->ne[0]);
+    const bool reduce = task.type == ggml_icl_task::task_type::MoeDownSum;
+    auto params = ggml_icl_make_mulmat_params(mat, reduce ? nrows : nrows * cl_uint(task.output->ne[1]), mulmat.fusion_flags);
+    params.stride_d = nrows;
+    const struct {
+        ggml_icl_mulmat_params common;
+        cl_uint num_experts, ne11, nbi1;
+    } kernel_params { params, cl_uint(mat->src[0]->ne[2]), cl_uint(ne11), cl_uint(mat->src[2]->nb[1] / sizeof(int32_t)) };
+    dispatch.arg(index, kernel_params);
+}
+
+void sgrow_kernel::enqueue(ggml_icl_dispatch & dispatch, size_t groups, size_t batches) const {
+    const size_t local[] = { sgsize * k_coop, num_subgroups, 1 };
+    const size_t global[] = { size_t(dispatch.task.output->ne[0]) / rows_per_group * local[0], groups, batches };
+    dispatch.enqueue(3, global, local);
+}
+
+void sgrow_kernel::submit_mm(ggml_icl_graph_memory & memory, ggml_icl_mulmat_task & mulmat) const {
+    GGML_ASSERT(mode == Mode::Mm && mulmat.activation.quantized);
+    ggml_icl_dispatch dispatch(memory, mulmat, kernel.get());
+    const auto offsets = bind_buffers(dispatch, mulmat);
+    const auto * weights = mulmat.mat->src[0];
+    const auto * input = mulmat.mat->src[1];
+    const auto ne02 = cl_uint(weights->ne[2]);
+    const auto ne12 = cl_uint(input->ne[2]);
+    const auto stride = cl_uint(mulmat.output->ne[0]) * cl_uint(mulmat.output->ne[1]);
+    const struct {
+        ggml_icl_mulmat_params common;
+        cl_uint ne11, ne02, ne12, broadcast2, broadcast3;
+    } params { ggml_icl_make_mulmat_params(mulmat.mat, stride, mulmat.fusion_flags), cl_uint(ne11), ne02, ne12,
+               ne12 / ne02, cl_uint(input->ne[3] / weights->ne[3]) };
+    dispatch.arg(5, params);
+    dispatch.arg(6, std::array<cl_ulong, 5>{ offsets.weights, offsets.output, offsets.fuse0, offsets.fuse1, 0 });
+    enqueue(dispatch, size_t(ggml_nrows(input)) / cols_per_group, 1);
+}
+
+void sgrow_kernel::submit_mmid(ggml_icl_graph_memory & memory, ggml_icl_task & task, const ggml_icl_mulmat_task & mulmat) const {
+    GGML_ASSERT(mode == Mode::Mmid && mulmat.activation.quantized);
+    ggml_icl_dispatch dispatch(memory, task, kernel.get());
+    const auto offsets = bind_buffers(dispatch, mulmat);
+    bind_mmid_params(dispatch, 6, mulmat);
+    dispatch.arg(7, std::array<cl_ulong, 5>{ offsets.weights, offsets.output, offsets.fuse0, offsets.fuse1, offsets.ids });
+    enqueue(dispatch, mulmat.mat->src[2]->ne[0], mulmat.mat->src[1]->ne[2]);
+}
+
+void sgrow_kernel::submit_mmid_dual(ggml_icl_graph_memory & memory, ggml_icl_task & task, const ggml_icl_mulmat_task & mulmat,
+                                    const ggml_icl_glu_task & glu, const ggml_icl_mulmat_task * up) const {
+    GGML_ASSERT(mode == Mode::MmidDual);
+    ggml_icl_dispatch dispatch(memory, task, kernel.get());
+    auto offsets = bind_buffers(dispatch, mulmat);
+    const auto * mat = mulmat.mat;
+    const auto * weights = mat->src[0];
+    auto second = dispatch.buffer(6, up ? up->mat->src[0] : weights);
+    if (!up) {
+        offsets.weights += (glu.gate->view_offs / mat->nb[0]) * weights->nb[1];
+        second += (glu.up->view_offs / mat->nb[0]) * weights->nb[1];
+    }
+    bind_mmid_params(dispatch, 7, mulmat);
+    const cl_ulong dual_offsets[] = { offsets.weights, offsets.output, offsets.fuse0, offsets.fuse1, offsets.ids, second, offsets.input };
+    const size_t count = mulmat.activation.quantized ? 6 : 7;
+    ggml_icl_check(clSetKernelArg(kernel.get(), 8, count * sizeof(cl_ulong), dual_offsets), "clSetKernelArg(offsets)");
+    dispatch.arg(9, static_cast<cl_uint>(glu.activation));
+    dispatch.arg(10, glu.alpha);
+    dispatch.arg(11, glu.limit);
+    enqueue(dispatch, 2 * size_t(mat->src[2]->ne[0]), mat->src[1]->ne[2]);
+}
+
+class ggml_icl_task_planner {
+public:
+    ggml_icl_task_planner(ggml_icl_device_instance & device, const ggml_cgraph * graph) : device(device), graph(graph) {}
+
+    ggml_icl_tasks build() {
+        // Record the version read by each input before fusion removes graph nodes.
+        analyze_graph();
+        // Build fused candidates and keep the child tasks needed for fallback.
+        build_greedy();
+        // Split unsupported candidates. Only configured tasks have quantization requests.
+        configure_tasks();
+        // Bind raw or packed inputs and insert standalone quantizers. Task order is now final.
+        resolve_quantization();
+        // Link physical buffer accesses and packed producers to the events to wait for.
+        build_dependencies();
+        // Kernel options depend on the final input and output formats.
+        for (const auto & task : tasks) {
+            task->compile_kernel(device);
+        }
+        return std::move(tasks);
+    }
+
+private:
+    using task_type = ggml_icl_task::task_type;
+    using tensor_ref = std::pair<const ggml_tensor *, size_t>;
+    struct consumer {
+        size_t index;
+        ggml_icl_task::quantize_request request;
+    };
+
+    ggml_icl_device_instance & device;
+    const ggml_cgraph * graph;
+    ggml_icl_tasks tasks;
+    std::map<const ggml_tensor *, int> node_indices;
+    std::vector<std::array<size_t, GGML_MAX_SRC>> versions;
+    std::map<tensor_ref, std::vector<consumer>> requests;
+
+    void analyze_graph();
+    void build_greedy();
+    void configure_tasks();
+    void resolve_quantization();
+    void build_dependencies();
+    bool can_replace_output(size_t producer, const tensor_ref & source) const;
+    bool match_swiglu_clamp(int index, const ggml_tensor *& gate, const ggml_tensor *& up, float & limit);
+    void fuse_mulmat(int & index, ggml_icl_mulmat_task & task, std::unique_ptr<ggml_icl_reduceadd_task> & reduction);
+    int match_moe_gateup(int start, const ggml_tensor *& gate, const ggml_tensor *& up,
+                         const ggml_tensor *& bias, const ggml_tensor *& gateup) const;
+    void build_moe_gateup(int start, int end, const ggml_tensor * gate, const ggml_tensor * up,
+                          const ggml_tensor * bias, const ggml_tensor * gateup);
+    void split_moe_gateup(size_t index, int error);
+    void split_moe_down_sum(size_t index, int error);
+};
+
+void ggml_icl_task_planner::fuse_mulmat(int & index, ggml_icl_mulmat_task & task,
+                                        std::unique_ptr<ggml_icl_reduceadd_task> & reduction) {
     const ggml_tensor * mat = task.mat;
     const bool by_id = mat->op == GGML_OP_MUL_MAT_ID;
     if (mat->src[by_id ? 3 : 2]) {
@@ -1774,11 +1912,12 @@ static void ggml_icl_fuse_mulmat(const ggml_cgraph * graph, int & index, ggml_ic
         task.fusion_flags |= flag;
         task.output = next;
         ++index;
+        task.output_index = index;
     }
 
     if (!by_id || task.output != graph->nodes[index] || task.output->ne[1] <= 1 ||
             task.output->ne[1] > graph->n_nodes - index ||
-            !ggml_node_has_n_uses(graph, index, static_cast<int32_t>(task.output->ne[1]))) {
+            (task.output->flags & GGML_TENSOR_FLAG_OUTPUT) || !ggml_node_has_n_uses(graph, index, static_cast<int32_t>(task.output->ne[1]))) {
         return;
     }
 
@@ -1863,8 +2002,8 @@ static void ggml_icl_fuse_mulmat(const ggml_cgraph * graph, int & index, ggml_ic
         return;
     }
 
-    task.reduce_output = std::make_unique<ggml_icl_reduceadd_task>(task.output, sum, task);
-    task.output = sum;
+    reduction = std::make_unique<ggml_icl_reduceadd_task>(task.output, sum);
+    reduction->output_index = last_add_index;
     index = last_add_index;
 }
 
@@ -1901,9 +2040,8 @@ static bool ggml_icl_moe_gateup_views_disjoint(const ggml_tensor * mat, const gg
 }
 
 // returns the index of the GLU if the glu chain at start can run as one moe_gateup task, otherwise -1
-static int ggml_icl_match_moe_gateup(const ggml_cgraph * graph, const std::map<const ggml_tensor *, int> & index,
-        int start, const ggml_tensor *& gate, const ggml_tensor *& up, const ggml_tensor *& bias,
-        const ggml_tensor *& gateup) {
+int ggml_icl_task_planner::match_moe_gateup(int start, const ggml_tensor *& gate, const ggml_tensor *& up,
+                        const ggml_tensor *& bias, const ggml_tensor *& gateup) const {
     gateup = nullptr;
     if (graph->nodes[start]->op != GGML_OP_MUL_MAT_ID) {
         return -1;
@@ -1953,7 +2091,7 @@ static int ggml_icl_match_moe_gateup(const ggml_cgraph * graph, const std::map<c
         ++end;
     }
     ggml_icl_chain chain;
-    if (end >= graph->n_nodes || !ggml_icl_find_glu_chain(graph, index, end, chain) ||
+    if (end >= graph->n_nodes || !ggml_icl_find_glu_chain(graph, node_indices, end, chain) ||
             chain.size() != size_t(end - start + 1) || !std::equal(chain.begin(), chain.end(), graph->nodes + start)) {
         return -1;
     }
@@ -1976,6 +2114,11 @@ static int ggml_icl_match_moe_gateup(const ggml_cgraph * graph, const std::map<c
     if (bias != (up_add ? up_add->src[1] : nullptr)) {
         return -1;
     }
+    const int second = start + (bias ? 2 : 1);
+    if (versions[start][1] != versions[second][1] || versions[start][2] != versions[second][2] ||
+            versions[start][3] != versions[second][3] || (bias && versions[start + 1][1] != versions[second + 1][1])) {
+        return -1;
+    }
     if (bias && (gate->src[3] || !ggml_icl_binary_supported(gate_add) || !ggml_icl_binary_supported(up_add) ||
             !ggml_is_contiguous(bias) || bias->ne[1] < gate->src[0]->ne[2])) {
         return -1;
@@ -1991,24 +2134,37 @@ static int ggml_icl_match_moe_gateup(const ggml_cgraph * graph, const std::map<c
     return end;
 }
 
-static void ggml_icl_build_tasks(ggml_icl_device_instance & device, const ggml_cgraph * graph, ggml_icl_tasks & tasks) {
-    struct quantized_input {
-        size_t version = 0;
-        const ggml_icl_quantize_task * task = nullptr;
-    };
+void ggml_icl_task_planner::analyze_graph() {
+    versions.resize(graph->n_nodes);
+    std::vector<int> writes;
+    for (int index = 0; index < graph->n_nodes; ++index) {
+        const auto * node = graph->nodes[index];
+        node_indices.emplace(node, index);
+        if (!(node->flags & GGML_TENSOR_FLAG_COMPUTE) || ggml_icl_is_metadata_op(node->op) || ggml_is_empty(node)) {
+            continue;
+        }
+        for (int slot = 0; slot < GGML_MAX_SRC; ++slot) {
+            const auto * input = node->src[slot];
+            if (!input) {
+                continue;
+            }
+            for (auto it = writes.rbegin(); it != writes.rend(); ++it) {
+                if (ggml_icl_overlaps(input, graph->nodes[*it])) {
+                    versions[index][slot] = size_t(*it) + 1;
+                    break;
+                }
+            }
+        }
+        writes.push_back(index);
+    }
+}
+
+void ggml_icl_task_planner::build_dependencies() {
     struct access {
-        size_t version = 0;
         const ggml_icl_task * writer = nullptr;
         std::set<const ggml_icl_task *> readers;
     };
-    struct tensor_producer {
-        int node_index;
-        ggml_icl_task * task;
-    };
-    size_t version_counter = 0;
     std::map<uintptr_t, access> ranges;
-    std::map<const ggml_tensor *, quantized_input> quantized;
-    std::map<const ggml_tensor *, tensor_producer> producers;
     const auto ensure_access_boundary = [&](uintptr_t address) {
         const auto next = ranges.lower_bound(address);
         if (next != ranges.end() && next->first == address) {
@@ -2025,12 +2181,11 @@ static void ggml_icl_build_tasks(ggml_icl_device_instance & device, const ggml_c
         const auto first = ensure_access_boundary(begin);
         return std::make_pair(first, ensure_access_boundary(begin + bytes));
     };
-    const auto link = [&](ggml_icl_task & task, std::string_view name, const ggml_tensor * tensor, bool write = false) {
+    const auto link = [&](std::set<const ggml_icl_task *> & dependencies, ggml_icl_task & task, const ggml_tensor * tensor, bool write = false) {
         if (!tensor) {
             return;
         }
         const auto [first, last] = get_tensor_access_range(tensor);
-        std::set<const ggml_icl_task *> dependencies;
         for (auto it = first; it != last; ++it) {
             auto & range = it->second;
             if (range.writer) {
@@ -2038,97 +2193,111 @@ static void ggml_icl_build_tasks(ggml_icl_device_instance & device, const ggml_c
             }
             if (write) {
                 dependencies.insert(range.readers.begin(), range.readers.end());
-                range = { ++version_counter, &task, {} };
+                range = { &task, {} };
             } else {
                 range.readers.insert(&task);
             }
         }
-        dependencies.erase(&task);
-        for (const auto * dependency : dependencies) {
-            task.dependencies.emplace(name, dependency);
-        }
     };
 
-    const auto create_quantize_task = [&](const ggml_tensor * input) -> std::pair<const ggml_icl_quantize_task &, const ggml_icl_task &> {
-        const auto producer = producers.find(input);
-        if (producer != producers.end() && ggml_node_has_n_uses(graph, producer->second.node_index, 1)) {
-            if (producer->second.task->type == ggml_icl_task::task_type::Glu) {
-                auto & glu = static_cast<ggml_icl_glu_task &>(*producer->second.task);
-                glu.quantized = std::make_unique<ggml_icl_quantize_task>(input);
-                glu.output = nullptr;
-                return { *glu.quantized, glu };
+    for (const auto & task : tasks) {
+        std::set<const ggml_icl_task *> dependencies;
+        for (const auto * input : task->inputs()) {
+            link(dependencies, *task, input);
+        }
+        for (const auto & request : task->query_inputs_quantize()) {
+            const auto & activation = *request.activation;
+            if (activation.quantized) {
+                dependencies.insert(activation.quantized->producer);
+            } else {
+                GGML_ASSERT(!request.required);
+                link(dependencies, *task, activation.tensor);
             }
         }
-
-        const auto [first, last] = get_tensor_access_range(input);
-        size_t version = 0;
-        for (auto it = first; it != last; ++it) {
-            version = std::max(version, it->second.version);
-        }
-        auto & packed = quantized[input];
-        if (!packed.task || packed.version != version) {
-            auto & quantize = ggml_icl_add_task<ggml_icl_quantize_task>(tasks, input);
-            link(quantize, "input", input);
-            packed = { version, &quantize };
-        }
-        return { *packed.task, *packed.task };
-    };
-
-    const auto find_clamp = [&](const ggml_tensor * tensor) -> const ggml_icl_task * {
-        const auto producer = producers.find(tensor);
-        if (tensor->op != GGML_OP_CLAMP || producer == producers.end() ||
-                !ggml_node_has_n_uses(graph, producer->second.node_index, 1) ||
-                producer->second.task->dependencies.count("input") != 1) {
-            return nullptr;
-        }
-        return producer->second.task;
-    };
-
-    // removes a task and hands its writes to the task that produced its input
-    const auto erase_clamp = [&](const ggml_tensor * tensor) {
-        const ggml_icl_task * task = producers.at(tensor).task;
-        const ggml_icl_task * producer = task->dependencies.find("input")->second;
-        for (auto & entry : ranges) {
-            auto & range = entry.second;
-            if (range.writer == task) {
-                range.writer = producer;
-            }
-            range.readers.erase(task);
-        }
-        producers.erase(tensor);
-        tasks.erase(std::find_if(tasks.begin(), tasks.end(), [&](const auto & t) { return t.get() == task; }));
-    };
-
-    // silu(clamp(gate, -inf, limit)) * clamp(up, -limit, limit) is SWIGLU_CLAMP
-    const auto match_swiglu_clamp = [&](const ggml_tensor * glu, const ggml_tensor *& gate, const ggml_tensor *& up, float & limit) {
-        if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || !glu->src[1] ||
-                !find_clamp(glu->src[0]) || !find_clamp(glu->src[1])) {
-            return false;
-        }
-        const ggml_tensor * gate_clamp = glu->src[0];
-        const ggml_tensor * up_clamp = glu->src[1];
-        const float gate_min = ggml_get_op_params_f32(gate_clamp, 0);
-        const float gate_max = ggml_get_op_params_f32(gate_clamp, 1);
-        const float up_min = ggml_get_op_params_f32(up_clamp, 0);
-        const float up_max = ggml_get_op_params_f32(up_clamp, 1);
-        if (gate_min > -std::numeric_limits<float>::max() || up_min != -up_max || gate_max != up_max || !(gate_max > 1e-6f) ||
-                !ggml_icl_elementwise_rows(gate_clamp->src[0], glu->type) || !ggml_icl_elementwise_rows(up_clamp->src[0], glu->type) ||
-                !ggml_are_same_shape(glu, gate_clamp->src[0]) || !ggml_are_same_shape(glu, up_clamp->src[0])) {
-            return false;
-        }
-        gate = gate_clamp->src[0];
-        up = up_clamp->src[0];
-        limit = gate_max;
-        erase_clamp(gate_clamp);
-        erase_clamp(up_clamp);
-        return true;
-    };
-
-    std::map<const ggml_tensor *, int> node_indices;
-    for (int i = 0; i < graph->n_nodes; ++i) {
-        node_indices.emplace(graph->nodes[i], i);
+        link(dependencies, *task, task->written_output(), true);
+        dependencies.erase(task.get());
+        task->dependencies.assign(dependencies.begin(), dependencies.end());
     }
+}
 
+bool ggml_icl_task_planner::match_swiglu_clamp(int index, const ggml_tensor *& gate, const ggml_tensor *& up, float & limit) {
+    const auto * glu = graph->nodes[index];
+    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || !glu->src[1] || glu->src[0] == glu->src[1]) {
+        return false;
+    }
+    const auto find_clamp = [&](int slot) {
+        const auto * tensor = glu->src[slot];
+        const int origin = static_cast<int>(versions[index][slot]) - 1;
+        if (tensor->op != GGML_OP_CLAMP || origin < 0 || graph->nodes[origin] != tensor || !ggml_icl_internal_node(graph, origin, 1)) {
+            return tasks.end();
+        }
+        for (int middle = origin + 1; middle < index; ++middle) {
+            const auto * node = graph->nodes[middle];
+            if (ggml_icl_overlaps(node, tensor->src[0])) {
+                return tasks.end();
+            }
+            for (const auto * src : node->src) {
+                if (src && ggml_icl_overlaps(src, tensor)) {
+                    return tasks.end();
+                }
+            }
+        }
+        return std::find_if(tasks.begin(), tasks.end(), [&](const auto & task) {
+            return task->type == task_type::Clamp && task->output_index == origin;
+        });
+    };
+    const auto gate_task = find_clamp(0);
+    const auto up_task = find_clamp(1);
+    if (gate_task == tasks.end() || up_task == tasks.end()) {
+        return false;
+    }
+    const auto * gate_clamp = glu->src[0];
+    const auto * up_clamp = glu->src[1];
+    const float gate_min = ggml_get_op_params_f32(gate_clamp, 0);
+    const float gate_max = ggml_get_op_params_f32(gate_clamp, 1);
+    const float up_min = ggml_get_op_params_f32(up_clamp, 0);
+    const float up_max = ggml_get_op_params_f32(up_clamp, 1);
+    if (gate_min > -std::numeric_limits<float>::max() || up_min != -up_max || gate_max != up_max || !(gate_max > 1e-6f) ||
+            !ggml_icl_elementwise_rows(gate_clamp->src[0], glu->type) || !ggml_icl_elementwise_rows(up_clamp->src[0], glu->type) ||
+            !ggml_are_same_shape(glu, gate_clamp->src[0]) || !ggml_are_same_shape(glu, up_clamp->src[0])) {
+        return false;
+    }
+    gate = gate_clamp->src[0];
+    up = up_clamp->src[0];
+    limit = gate_max;
+    const auto first = std::min(gate_task, up_task);
+    tasks.erase(std::max(gate_task, up_task));
+    tasks.erase(first);
+    return true;
+}
+
+void ggml_icl_task_planner::build_moe_gateup(int start, int end, const ggml_tensor * gate, const ggml_tensor * up,
+                                             const ggml_tensor * bias, const ggml_tensor * gateup) {
+    auto glu = std::make_unique<ggml_icl_glu_task>(graph->nodes[end]);
+    glu->output_index = end;
+    if (gateup) {
+        auto mat = std::make_unique<ggml_icl_mulmat_task>(gateup, versions[start][1]);
+        mat->output_index = start;
+        ggml_icl_add_task<ggml_icl_moe_gateup_task>(tasks, std::move(mat), std::move(glu));
+        return;
+    }
+    const auto make_mulmat = [&](const ggml_tensor * mat, const ggml_tensor * dst) {
+        const int index = graph->nodes[start] == mat ? start : start + (bias ? 2 : 1);
+        auto mulmat = std::make_unique<ggml_icl_mulmat_task>(mat, versions[index][1]);
+        if (bias) {
+            mulmat->fuse[0] = bias;
+            mulmat->fusion_flags = GGML_ICL_BIAS0;
+        }
+        mulmat->output = dst;
+        mulmat->output_index = index + (bias ? 1 : 0);
+        return mulmat;
+    };
+    auto gate_task = make_mulmat(gate, glu->gate);
+    auto up_task = make_mulmat(up, glu->up);
+    ggml_icl_add_task<ggml_icl_moe_gateup_task>(tasks, std::move(gate_task), std::move(up_task), std::move(glu));
+}
+
+void ggml_icl_task_planner::build_greedy() {
     for (int index = 0; index < graph->n_nodes; ++index) {
         const ggml_tensor * node = graph->nodes[index];
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_icl_is_metadata_op(node->op) || ggml_is_empty(node)) {
@@ -2139,175 +2308,198 @@ static void ggml_icl_build_tasks(ggml_icl_device_instance & device, const ggml_c
         const ggml_tensor * moe_up = nullptr;
         const ggml_tensor * moe_bias = nullptr;
         const ggml_tensor * moe_gateup = nullptr;
-        const int moe_end = ggml_icl_match_moe_gateup(graph, node_indices, index, moe_gate, moe_up, moe_bias, moe_gateup);
+        const int moe_end = match_moe_gateup(index, moe_gate, moe_up, moe_bias, moe_gateup);
 
         if (moe_end >= 0) {
-            const ggml_tensor * glu = graph->nodes[moe_end];
-            const ggml_tensor * source = moe_gateup ? moe_gateup : moe_gate;
-            const auto input = create_quantize_task(source->src[1]);
-            if (moe_gateup) {
-                auto mulmat = std::make_unique<ggml_icl_mulmat_task>(moe_gateup, input.first, input.second);
-                auto & task = ggml_icl_add_task<ggml_icl_moe_gateup_task>(tasks, std::move(mulmat),
-                        std::make_unique<ggml_icl_glu_task>(glu));
-                link(task, "weights", moe_gateup->src[0]);
-                link(task, "weights1", moe_gateup->src[0]);
-                link(task, "scale", moe_gateup->src[3]);
-                link(task, "ids", moe_gateup->src[2]);
-            } else {
-                const auto make_mulmat = [&](const ggml_tensor * mat, const ggml_tensor * dst) {
-                    auto mulmat = std::make_unique<ggml_icl_mulmat_task>(mat, input.first, input.second);
-                    if (moe_bias) {
-                        mulmat->fuse[0] = moe_bias;
-                        mulmat->fusion_flags = GGML_ICL_BIAS0;
-                    }
-                    mulmat->output = dst;
-                    return mulmat;
-                };
-                auto & task = ggml_icl_add_task<ggml_icl_moe_gateup_task>(tasks, make_mulmat(moe_gate, glu->src[0]),
-                        make_mulmat(moe_up, glu->src[1]), std::make_unique<ggml_icl_glu_task>(glu));
-                link(task, "weights", moe_gate->src[0]);
-                link(task, "weights1", moe_up->src[0]);
-                link(task, "scale", moe_gate->src[3]);
-                link(task, "fuse0", moe_bias);
-                link(task, "ids", moe_gate->src[2]);
-                // reserve the intermediates for the split tasks
-                link(task, "gate", glu->src[0], true);
-                link(task, "up", glu->src[1], true);
-            }
+            build_moe_gateup(index, moe_end, moe_gate, moe_up, moe_bias, moe_gateup);
             index = moe_end;
         } else if (ggml_icl_matmul_supported(node)) {
-            const bool by_id = node->op == GGML_OP_MUL_MAT_ID;
-            const auto [packed, producer] = create_quantize_task(node->src[1]);
-            auto & task = ggml_icl_add_task<ggml_icl_mulmat_task>(tasks, node, packed, producer);
-            ggml_icl_fuse_mulmat(graph, index, task);
-            // reserve the intermediate for the split reduceadd
-            if (task.reduce_output) {
-                link(task, "intermediate", task.reduce_output->input, true);
-            }
-            link(task, "weights", node->src[0]);
-            link(task, "scale", node->src[by_id ? 3 : 2]);
-            link(task, "fuse0", task.fuse[0]);
-            link(task, "fuse1", task.fuse[1]);
-            if (by_id) {
-                link(task, "ids", node->src[2]);
+            auto mulmat = std::make_unique<ggml_icl_mulmat_task>(node, versions[index][1]);
+            mulmat->output_index = index;
+            std::unique_ptr<ggml_icl_reduceadd_task> reduction;
+            fuse_mulmat(index, *mulmat, reduction);
+            if (reduction) {
+                ggml_icl_add_task<ggml_icl_moe_down_sum_task>(tasks, std::move(mulmat), std::move(reduction));
+            } else {
+                tasks.push_back(std::move(mulmat));
             }
         } else if (ggml_icl_binary_supported(node)) {
-            auto & task = ggml_icl_add_task<ggml_icl_binary_task>(tasks, node);
-            link(task, "lhs", node->src[0]);
-            link(task, "rhs", node->src[1]);
-            if (node->op == GGML_OP_ADD_ID) {
-                link(task, "ids", node->src[2]);
-            }
+            ggml_icl_add_task<ggml_icl_binary_task>(tasks, node);
         } else if (node->op == GGML_OP_GLU && ggml_icl_glu_supported(node)) {
             const ggml_tensor * gate = nullptr;
             const ggml_tensor * up = nullptr;
             float limit = 0.0f;
-            const bool clamped = match_swiglu_clamp(node, gate, up, limit);
-            auto & task = clamped ? ggml_icl_add_task<ggml_icl_glu_task>(tasks, node, GGML_GLU_OP_SWIGLU_CLAMP, limit, gate, up) :
-                                    ggml_icl_add_task<ggml_icl_glu_task>(tasks, node);
-            link(task, "gate", task.gate);
-            link(task, "up", task.up);
+            if (match_swiglu_clamp(index, gate, up, limit)) {
+                ggml_icl_add_task<ggml_icl_glu_task>(tasks, node, GGML_GLU_OP_SWIGLU_CLAMP, limit, gate, up);
+            } else {
+                ggml_icl_add_task<ggml_icl_glu_task>(tasks, node);
+            }
         } else if (node->op == GGML_OP_CLAMP && ggml_icl_clamp_supported(node)) {
-            link(ggml_icl_add_task<ggml_icl_clamp_task>(tasks, node), "input", node->src[0]);
+            ggml_icl_add_task<ggml_icl_clamp_task>(tasks, node);
         } else {
             throw std::runtime_error(std::string("unsupported operation ") + ggml_op_name(node->op));
         }
-        auto & task = *tasks.back();
-        link(task, "output", task.output, true);
-        producers.emplace(task.output, tensor_producer{ index, &task });
+        tasks.back()->output_index = index;
     }
+}
 
-    const auto replace_downstream_dependency = [&tasks](size_t start, const ggml_icl_task * from, const ggml_icl_task * to) {
-        for (size_t downstream = start; downstream < tasks.size(); ++downstream) {
-            for (auto & dependency : tasks[downstream]->dependencies) {
-                if (dependency.second == from) {
-                    dependency.second = to;
-                }
-            }
+void ggml_icl_task_planner::split_moe_gateup(size_t index, int error) {
+    auto & moe = static_cast<ggml_icl_moe_gateup_task &>(*tasks[index]);
+    if (error != static_cast<int>(ggml_icl_moe_gateup_task::ConfigureError::Disabled)) {
+        GGML_LOG_INFO("ICL: unfusing %s (configure error %d)\n", moe.name, error);
+    }
+    auto glu = std::move(moe.glu);
+    if (moe.gateup) {
+        auto gateup = std::move(moe.gateup);
+        tasks[index] = std::move(gateup);
+    } else {
+        auto first = std::move(moe.gate);
+        auto second = std::move(moe.up);
+        if (first->output_index > second->output_index) {
+            std::swap(first, second);
         }
-    };
+        tasks[index] = std::move(first);
+        ++index;
+        tasks.insert(tasks.begin() + index, std::move(second));
+    }
+    tasks.insert(tasks.begin() + index + 1, std::move(glu));
+}
 
-    std::multimap<const ggml_tensor *, std::pair<ggml_type, bool>> quantize_requests;
+void ggml_icl_task_planner::split_moe_down_sum(size_t index, int error) {
+    auto & moe = static_cast<ggml_icl_moe_down_sum_task &>(*tasks[index]);
+    GGML_LOG_INFO("ICL: unfusing %s (configure error %d)\n", moe.name, error);
+    auto down = std::move(moe.down);
+    auto sum = std::move(moe.sum);
+    tasks[index] = std::move(down);
+    tasks.insert(tasks.begin() + index + 1, std::move(sum));
+}
+
+void ggml_icl_task_planner::configure_tasks() {
     for (size_t task_index = 0; task_index < tasks.size();) {
         ggml_icl_task & task = *tasks[task_index];
         const auto error = task.configure(device);
         if (!error) {
             for (const auto & request : task.query_inputs_quantize()) {
-                const auto range = quantize_requests.equal_range(request.tensor);
-                const auto existing = std::find_if(range.first, range.second, [&](const auto & entry) {
-                    return entry.second.first == request.type;
-                });
-                if (existing == range.second) {
-                    quantize_requests.emplace(request.tensor, std::make_pair(request.type, request.required));
-                } else {
-                    existing->second.second |= request.required;
-                }
+                const auto & activation = *request.activation;
+                requests[{ activation.tensor, activation.version }].push_back({ task_index, request });
             }
             ++task_index;
             continue;
         }
 
+        // Retry the same index after the first child replaces the fused task.
+        GGML_ASSERT(*error >= ggml_icl_task::first_task_error);
         switch (task.type) {
-            case ggml_icl_task::task_type::MoeGateUp: {
-                auto & moe = static_cast<ggml_icl_moe_gateup_task &>(task);
-                switch (static_cast<ggml_icl_moe_gateup_task::ConfigureError>(*error)) {
-                    case ggml_icl_moe_gateup_task::ConfigureError::CannotFuse: {
-                        if (ggml_icl_moe_gateup_task::is_fusion_enabled()) {
-                            GGML_LOG_INFO("ICL: unfusing %s\n", moe.name);
-                        }
-                        if (moe.gateup) {
-                            auto gateup = std::move(moe.gateup);
-                            auto glu = std::move(moe.glu);
-                            gateup->dependencies = moe.dependencies;
-                            glu->dependencies.emplace("gate", gateup.get());
-                            glu->dependencies.emplace("up", gateup.get());
-                            replace_downstream_dependency(task_index + 1, &moe, glu.get());
-                            tasks[task_index] = std::move(gateup);
-                            tasks.insert(tasks.begin() + task_index + 1, std::move(glu));
-                            continue;
-                        }
-                        auto gate = std::move(moe.gate);
-                        auto up = std::move(moe.up);
-                        auto glu = std::move(moe.glu);
-                        gate->dependencies = moe.dependencies;
-                        up->dependencies = moe.dependencies;
-                        glu->dependencies = moe.dependencies;
-                        glu->dependencies.emplace("gate", gate.get());
-                        glu->dependencies.emplace("up", up.get());
-                        replace_downstream_dependency(task_index + 1, &moe, glu.get());
-                        tasks[task_index] = std::move(gate); // destroys moe
-                        tasks.insert(tasks.begin() + task_index + 1, std::move(up));
-                        tasks.insert(tasks.begin() + task_index + 2, std::move(glu));
-                        continue;
-                    }
-                    default:
-                        GGML_ASSERT(false);
-                }
-            }
-            case ggml_icl_task::task_type::MulMat: {
-                auto & mulmat = static_cast<ggml_icl_mulmat_task &>(task);
-                switch (static_cast<ggml_icl_mulmat_task::ConfigureError>(*error)) {
-                    case ggml_icl_mulmat_task::ConfigureError::CannotReduce: {
-                        GGML_LOG_INFO("ICL: unfusing reduceadd from %s\n", mulmat.name);
-                        GGML_ASSERT(mulmat.reduce_output);
-                        auto reduceadd = std::move(mulmat.reduce_output);
-                        mulmat.output = reduceadd->input;
-                        replace_downstream_dependency(task_index + 1, &mulmat, reduceadd.get());
-                        tasks.insert(tasks.begin() + task_index + 1, std::move(reduceadd));
-                        continue;
-                    }
-                    default:
-                        GGML_ASSERT(false);
-                }
-            }
+            case task_type::MoeGateUp:
+                split_moe_gateup(task_index, *error);
+                break;
+            case task_type::MoeDownSum:
+                split_moe_down_sum(task_index, *error);
+                break;
             default:
                 GGML_ASSERT(false);
         }
     }
+}
 
-    for (const auto & task : tasks) {
-        task->compile_kernel(device);
+bool ggml_icl_task_planner::can_replace_output(size_t producer, const tensor_ref & source) const {
+    // A fused producer writes only packed data. Check original uses before checking aliases.
+    const auto * tensor = source.first;
+    const int origin = tasks[producer]->output_index;
+    int32_t uses = 0;
+    for (int index = origin + 1; index < graph->n_nodes; ++index) {
+        const auto * node = graph->nodes[index];
+        if (ggml_icl_is_metadata_op(node->op)) {
+            if ((node->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_icl_overlaps(tensor, node)) {
+                return false;
+            }
+            continue;
+        }
+        if (node->src[1] == tensor && versions[index][1] == source.second &&
+                (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID)) {
+            ++uses;
+        }
     }
+    if (!ggml_node_has_n_uses(graph, origin, uses)) {
+        return false;
+    }
+    for (size_t index = producer + 1; index < tasks.size(); ++index) {
+        const auto & task = tasks[index];
+        for (const auto * input : task->inputs()) {
+            if (input && ggml_icl_overlaps(tensor, input)) {
+                return false;
+            }
+        }
+        for (const auto & request : task->query_inputs_quantize()) {
+            const auto & activation = *request.activation;
+            if ((activation.tensor != tensor || activation.version != source.second) && ggml_icl_overlaps(tensor, activation.tensor)) {
+                return false;
+            }
+        }
+        const auto * output = task->output;
+        if (ggml_is_contiguous(output) && output->data == tensor->data && ggml_nbytes(output) >= ggml_nbytes(tensor)) {
+            break;
+        }
+    }
+    return true;
+}
+
+void ggml_icl_task_planner::resolve_quantization() {
+    std::map<tensor_ref, size_t> producers;
+    for (size_t index = 0; index < tasks.size(); ++index) {
+        const auto & task = tasks[index];
+        producers[{ task->output, size_t(task->output_index) + 1 }] = index;
+    }
+    std::multimap<size_t, std::unique_ptr<ggml_icl_quantize_task>> insertions;
+    for (const auto & [source, consumers] : requests) {
+        const auto producer = producers.find(source);
+        const auto type = consumers.front().request.type;
+        // Try producer fusion even when all consumers can read raw data.
+        const bool compatible = std::all_of(consumers.begin(), consumers.end(), [type](const consumer & entry) {
+            return !entry.request.nofuse && entry.request.type == type;
+        });
+        if (compatible && producer != producers.end() && producer->second < consumers.front().index && can_replace_output(producer->second, source)) {
+            auto quantize = std::make_unique<ggml_icl_quantize_task>(source.first);
+            auto * result = quantize.get();
+            if (tasks[producer->second]->try_fuse_output_quantize(quantize, type)) {
+                GGML_ASSERT(!quantize);
+                for (const auto & entry : consumers) {
+                    entry.request.activation->quantized = result;
+                }
+                continue;
+            }
+        }
+        std::set<ggml_type> required;
+        for (const auto & entry : consumers) {
+            if (entry.request.required) {
+                required.insert(entry.request.type);
+            }
+        }
+        for (const auto format : required) {
+            GGML_ASSERT(format == GGML_TYPE_Q8_1_X4);
+            auto quantize = std::make_unique<ggml_icl_quantize_task>(source.first);
+            size_t first = tasks.size();
+            for (const auto & entry : consumers) {
+                if (entry.request.type == format) {
+                    first = std::min(first, entry.index);
+                    entry.request.activation->quantized = quantize.get();
+                }
+            }
+            insertions.emplace(first, std::move(quantize));
+        }
+    }
+    // Insert from the end to keep earlier consumer indices valid.
+    for (auto it = insertions.rbegin(); it != insertions.rend(); ++it) {
+        tasks.insert(tasks.begin() + it->first, std::move(it->second));
+    }
+}
+
+static void ggml_icl_submit_tasks(ggml_icl_graph_memory & memory, ggml_icl_tasks & tasks, const ggml_icl_task *& current) {
+    for (const auto & task : tasks) {
+        current = task.get();
+        task->submit(memory);
+    }
+    current = nullptr;
 }
 
 static ggml_status ggml_icl_compute_tasks(ggml_icl_device_context & ctx, ggml_icl_tasks & tasks) {
@@ -2320,8 +2512,8 @@ static ggml_status ggml_icl_compute_tasks(ggml_icl_device_context & ctx, ggml_ic
     try {
         if (!ctx.device->svm_fine_grain_system) {
             for (const auto & task : tasks) {
-                if (task->output) {
-                    memory.mark_output(task->output);
+                if (const auto * output = task->written_output()) {
+                    memory.mark_output(output);
                 }
             }
         }
@@ -2329,11 +2521,7 @@ static ggml_status ggml_icl_compute_tasks(ggml_icl_device_context & ctx, ggml_ic
             current = task.get();
             task->prepare(memory);
         }
-        for (const auto & task : tasks) {
-            current = task.get();
-            task->submit(memory);
-        }
-        current = nullptr;
+        ggml_icl_submit_tasks(memory, tasks, current);
         std::vector<cl_event> events;
         events.reserve(tasks.size());
         for (const auto & task : tasks) {
@@ -2378,8 +2566,7 @@ static ggml_status ggml_icl_compute_tasks(ggml_icl_device_context & ctx, ggml_ic
 static ggml_status ggml_icl_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     try {
         auto * ctx = static_cast<ggml_icl_device_context *>(backend->context);
-        ggml_icl_tasks tasks;
-        ggml_icl_build_tasks(*ctx->device, graph, tasks);
+        auto tasks = ggml_icl_task_planner(*ctx->device, graph).build();
         return ggml_icl_compute_tasks(*ctx, tasks);
     } catch (const std::exception & error) {
         GGML_LOG_ERROR("ICL: task planning failed: %s\n", error.what());

@@ -40,16 +40,20 @@ typedef FLOAT_TYPE sgrow_scratch[NUM_ROWS][NUM_K_COOP][NUM_COLS];
 # endif
 #endif
 
+#if defined(ACT_NOTQUANT_TYPE) && !defined(MMID_ACT_SHARE)
+# error ACT_NOTQUANT_TYPE requires MMID_ACT_SHARE
+#endif
+
 #ifdef MMID_ACT_SHARE
-# if !(defined(MUL_MAT_ID) && defined(INTEL_IP_VERSION) && !defined(SGROW_NOASM) && NUM_K_COOP == 1 && NUM_COLS == 1)
-#   error MMID_ACT_SHARE requires MUL_MAT_ID, INTEL_IP_VERSION, NUM_K_COOP == 1 and NUM_COLS == 1
+# if !(defined(MUL_MAT_ID_DUAL) && defined(INTEL_IP_VERSION) && !defined(SGROW_NOASM) && NUM_K_COOP == 1 && NUM_COLS == 1)
+#   error MMID_ACT_SHARE requires MUL_MAT_ID_DUAL, INTEL_IP_VERSION, NUM_K_COOP == 1 and NUM_COLS == 1
 # endif
 # if MMID_ACT_SHARE <= 0 || MMID_ACT_SHARE % 256 != 0
 #   error MMID_ACT_SHARE must be a positive multiple of 256
 # endif
-# ifdef UNQUANT_ACT
-typedef float B_TYPE;
-#   define B_BLOCK_STEP 4
+# ifdef ACT_NOTQUANT_TYPE
+typedef FP_TYPE(ACT_NOTQUANT_TYPE) B_TYPE;
+#   define B_BLOCK_STEP 1
 #   define NO_EXPORT
 #   include "quantize_q8_1_x4.cl"
 #   undef NO_EXPORT
@@ -64,7 +68,7 @@ typedef struct {
 } sgrow_act_block;
 #endif
 
-#if !defined(UNQUANT_ACT)
+#ifndef ACT_NOTQUANT_TYPE
 typedef block_q8_1_x4_packed128 B_TYPE;
 # define B_BLOCK_STEP QUANT_K_Q8_1_X4
 #endif
@@ -82,14 +86,14 @@ static inline void act_share_load_k256(const __global B_TYPE * activations, cons
     const uint16_t ds_idx = ((subid & (uint16_t)(1)) << 1u) + (row >> 1u);
 # endif
 
-# ifdef UNQUANT_ACT
+# ifdef ACT_NOTQUANT_TYPE
 #   if defined(SG_A_SHAPE_16x4)
     const uint32_t sibling_mask = 4u;
 #   elif defined(SG_A_SHAPE_32x2)
     const uint32_t sibling_mask = 1u;
 #   endif
     const uint32_t cluster_idx = ((subid >> 1u) << 3u) + qs_idx;
-    const float16 values = vload16(0, activations + slice_col + cluster_idx * 16u);
+    const float16 values = convert_float16(load_fpv16(activations + slice_col, cluster_idx, ACT_NOTQUANT_TYPE));
     float scale;
     int sum;
     const char16 quantized = subgroup_quantize_q8_1_x8(values, sibling_mask, &scale, &sum);
@@ -753,6 +757,9 @@ __kernel void mul_mat_id_dual_vec_sgrow_iqk(MMVECID_DUAL_KERNEL_ARGS, GLU_ARGS) 
         fuse1 = (const __global D_TYPE *) ((const __global uchar *) fuse1 + offsets.fuse1);
     }
     ids = (const __global int32_t *) ((const __global uchar *) ids + offsets.ids);
+#ifdef ACT_NOTQUANT_TYPE
+    activations = (const __global B_TYPE *) ((const __global uchar *) activations + offsets.activations);
+#endif
     compute_outputs(weights, activations, output, fuse0, fuse1,
                     ids,
                     glu_op_id, glu_alpha, glu_limit,

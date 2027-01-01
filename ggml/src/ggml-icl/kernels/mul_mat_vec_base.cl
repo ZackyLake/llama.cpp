@@ -51,6 +51,9 @@ typedef struct {
 #ifdef MUL_MAT_ID_DUAL
     ulong weights1;
 #endif
+#ifdef ACT_NOTQUANT_TYPE
+    ulong activations;
+#endif
 } mmvec_buffer_offsets;
 
 #define MMVEC_KERNEL_ARGS MMVEC_BUFFER_ARGS, mmvec_params params, mmvec_buffer_offsets offsets

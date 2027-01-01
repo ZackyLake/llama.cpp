@@ -46,6 +46,11 @@ typedef uint uint32_t;
 #define load_fpv8_fp32(input, index) vload8((index), (input))
 #define load_fpv8_bf16(input, index) icl_bf16_to_fp32(vload8((index), (input)))
 
+#define load_fpv16(input, index, type) FP_CONCAT(load_fpv16_, type)(input, index)
+#define load_fpv16_fp16(input, index) vload16((index), (input))
+#define load_fpv16_fp32(input, index) vload16((index), (input))
+#define load_fpv16_bf16(input, index) icl_bf16_to_fp32(vload16((index), (input)))
+
 #define fp_to_float(value, type) FP_CONCAT(fp_to_float_, type)(value)
 #define fp_to_float_fp16(value) convert_float(value)
 #define fp_to_float_fp32(value) (value)
